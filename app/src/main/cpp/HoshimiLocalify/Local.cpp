@@ -17,6 +17,7 @@
 #include "BaseDefine.h"
 #include "string_parser/StringParser.hpp"
 #include "string_parser/DictionaryPatterns.hpp"
+#include "string_parser/TextWhitespace.hpp"
 
 // #include "cpprest/details/http_helpers.h"
 
@@ -30,6 +31,14 @@ namespace HoshimiLocal::Local {
     std::unordered_map<std::string, std::string> genericFmtText{};
     std::unordered_map<std::string, std::string> genericDictionaryText{};
     DictionaryPatterns::Matcher genericDictionaryMatcher;
+
+    // 공백/줄바꿈을 모두 제거한 원문 -> 번역문. 서로 다른 번역이 같은 키로 모이면 ambiguous로 두고 사용하지 않는다.
+    struct CompactGenericEntry {
+        std::string value;
+        bool ambiguous = false;
+    };
+    std::unordered_map<std::string, CompactGenericEntry> genericCompactText{};
+    std::unordered_map<std::string, CompactGenericEntry> genericCompactFmtText{};
     bool genericDataLoaded = false;
     std::vector<std::string> genericTextDumpData{};
     std::vector<std::string> genericSplittedDumpData{};
@@ -301,6 +310,35 @@ namespace HoshimiLocal::Local {
         genericText.insert(appendsText.begin(), appendsText.end());
     }
 
+    // 원문 키의 공백/줄바꿈을 모두 제거한 fallback 맵을 만든다.
+    // 키 앞뒤 공백을 무시하므로, 그 경우 번역문 앞뒤 공백도 떼어 저장한다. (예: "進行中\n" -> "진행중\n" 은 "진행중"으로)
+    size_t BuildCompactGenericMap(const std::unordered_map<std::string, std::string>& source,
+                                  std::unordered_map<std::string, CompactGenericEntry>& target) {
+        target.clear();
+        target.reserve(source.size());
+        for (const auto& [key, value] : source) {
+            const auto keyParts = TextWhitespace::SplitOuterWhitespace(key);
+            auto compactKey = TextWhitespace::RemoveWhitespace(keyParts.core);
+            if (compactKey.empty()) continue;
+
+            std::string compactValue = keyParts.core.size() == key.size()
+                    ? value
+                    : std::string(TextWhitespace::SplitOuterWhitespace(value).core);
+            if (const auto iter = target.find(compactKey); iter == target.end()) {
+                target.emplace(std::move(compactKey), CompactGenericEntry{std::move(compactValue)});
+            }
+            else if (iter->second.value != compactValue) {
+                iter->second.ambiguous = true;
+            }
+        }
+
+        size_t ambiguousCount = 0;
+        for (const auto& [_, entry] : target) {
+            if (entry.ambiguous) ambiguousCount++;
+        }
+        return ambiguousCount;
+    }
+
     bool ReplaceString(std::string* str, const std::string& oldSubstr, const std::string& newSubstr) {
         size_t pos = str->find(oldSubstr);
         if (pos != std::string::npos) {
@@ -445,6 +483,8 @@ namespace HoshimiLocal::Local {
         genericFmtText.clear();
         genericDictionaryText.clear();
         genericDictionaryMatcher.Clear();
+        genericCompactText.clear();
+        genericCompactFmtText.clear();
         if (std::filesystem::is_regular_file(dictionaryFile)) {
             try {
                 std::ifstream file(dictionaryFile);
@@ -472,6 +512,8 @@ namespace HoshimiLocal::Local {
             }
         }
         ProcessGenericTextLabels();
+        const auto ambiguousCompactText = BuildCompactGenericMap(genericText, genericCompactText);
+        const auto ambiguousCompactFmtText = BuildCompactGenericMap(genericFmtText, genericCompactFmtText);
         const auto invalidDictionaryPatterns = genericDictionaryMatcher.SetPatterns(genericDictionaryText);
         for (const auto& source : invalidDictionaryPatterns) {
             Log::ErrorFmt("Invalid generic dictionary pattern: %s", source.c_str());
@@ -479,6 +521,9 @@ namespace HoshimiLocal::Local {
         Log::InfoFmt("%ld generic text items loaded.", genericText.size());
         Log::InfoFmt("%ld generic format text items loaded.", genericFmtText.size());
         Log::InfoFmt("%ld generic dictionary pattern items loaded.", genericDictionaryText.size() - invalidDictionaryPatterns.size());
+        Log::InfoFmt("%ld generic whitespace-insensitive items (%ld ambiguous skipped).",
+                     genericCompactText.size() + genericCompactFmtText.size(),
+                     ambiguousCompactText + ambiguousCompactFmtText);
         genericDataLoaded = true;
         return true;
     }
@@ -642,6 +687,91 @@ namespace HoshimiLocal::Local {
         }
     }
 
+    // 완전 일치 이후 단계: 카드 레벨(+), fmt({0}), 사전 패턴. localDataMutex를 잡은 상태에서 호출해야 한다.
+    bool FindGenericTextVariant(const std::string& text, std::string* newStr) {
+        // 카드 레벨 필터링
+        if (auto plusPos = text.find_last_not_of('+'); plusPos != std::string::npos) {
+            const auto noPlusText = text.substr(0, plusPos + 1);
+
+            if (const auto iter = genericText.find(noPlusText); iter != genericText.end()) {
+                size_t plusCount = text.length() - (plusPos + 1);
+                *newStr = iter->second + std::string(plusCount, '+');
+                return true;
+            }
+        }
+
+        // fmt 텍스트
+        auto fmtText = StringParser::ParseItems::parse(text, false);
+        if (fmtText.isValid) {
+            const auto fmtStr = fmtText.ToFmtString();
+            if (auto it = genericFmtText.find(fmtStr); it != genericFmtText.end()) {
+                auto newRet = fmtText.MergeText(it->second);
+                if (!newRet.empty()) {
+                    *newStr = newRet;
+                    return true;
+                }
+            }
+        }
+
+        return genericDictionaryMatcher.Match(text, newStr);
+    }
+
+    // 문장 중간 공백/줄바꿈까지 무시하고 찾는다. (예: "…できる\nLvが…" == "…できるLvが…")
+    bool FindCompactGenericText(const std::string& text, std::string* newStr) {
+        if (const auto iter = genericCompactText.find(TextWhitespace::RemoveWhitespace(text));
+            iter != genericCompactText.end() && !iter->second.ambiguous) {
+            *newStr = iter->second.value;
+            return true;
+        }
+
+        auto fmtText = StringParser::ParseItems::parse(text, false);
+        if (fmtText.isValid) {
+            const auto compactFmtStr = TextWhitespace::RemoveWhitespace(fmtText.ToFmtString());
+            if (const auto iter = genericCompactFmtText.find(compactFmtStr);
+                iter != genericCompactFmtText.end() && !iter->second.ambiguous) {
+                auto newRet = fmtText.MergeText(iter->second.value);
+                if (!newRet.empty()) {
+                    *newStr = std::move(newRet);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 공백/줄바꿈 차이 fallback. 원문 앞뒤 공백은 조회할 때만 무시하고, 결과는 JSON 번역문 그대로 쓴다.
+    // (예: "アクセサリの上限突破に使用する\n\n" -> "액세서리 상한 돌파에 사용됩니다")
+    bool FindWhitespaceInsensitiveGenericText(const std::string& origText, std::string* newStr) {
+        const auto parts = TextWhitespace::SplitOuterWhitespace(origText);
+        if (parts.core.empty()) return false;
+
+        const std::string core(parts.core);
+        const bool hasOuterWhitespace = core.size() != origText.size();
+        std::string coreTrans;
+        bool found = false;
+
+        if (hasOuterWhitespace) {
+            if (const auto iter = genericText.find(core); iter != genericText.end()) {
+                coreTrans = iter->second;
+                found = true;
+            }
+            else if (translatedText.contains(core)) {
+                return false;
+            }
+            else {
+                found = FindGenericTextVariant(core, &coreTrans);
+            }
+        }
+        // 중간 공백 무시는 일본어가 섞인 문장에만 적용 (숫자/기호만 있는 텍스트가 엉뚱하게 바뀌는 것 방지)
+        if (!found && Misc::ContainsJapanese(std::string_view(core))) {
+            found = FindCompactGenericText(core, &coreTrans);
+        }
+        if (!found) return false;
+
+        *newStr = std::move(coreTrans);
+        return true;
+    }
+
     bool GetGenericText(const std::string& origText, std::string* newStr) {
         std::shared_lock<std::shared_mutex> lock(localDataMutex);
         // 완전 일치
@@ -654,31 +784,10 @@ namespace HoshimiLocal::Local {
             return false;
         }
 
-        // 카드 레벨 필터링
-        if (auto plusPos = origText.find_last_not_of('+'); plusPos != std::string::npos) {
-            const auto noPlusText = origText.substr(0, plusPos + 1);
+        if (FindGenericTextVariant(origText, newStr)) return true;
 
-            if (const auto iter = genericText.find(noPlusText); iter != genericText.end()) {
-                size_t plusCount = origText.length() - (plusPos + 1);
-                *newStr = iter->second + std::string(plusCount, '+');
-                return true;
-            }
-        }
-
-        // fmt 텍스트
-        auto fmtText = StringParser::ParseItems::parse(origText, false);
-        if (fmtText.isValid) {
-            const auto fmtStr = fmtText.ToFmtString();
-            if (auto it = genericFmtText.find(fmtStr); it != genericFmtText.end()) {
-                auto newRet = fmtText.MergeText(it->second);
-                if (!newRet.empty()) {
-                    *newStr = newRet;
-                    return true;
-                }
-            }
-        }
-
-        if (genericDictionaryMatcher.Match(origText, newStr)) return true;
+        // 공백/줄바꿈 차이 fallback
+        if (FindWhitespaceInsensitiveGenericText(origText, newStr)) return true;
 
         auto ret = false;
 
