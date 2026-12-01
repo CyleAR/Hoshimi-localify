@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -69,8 +70,9 @@ fun PrivateServerPage(modifier: Modifier = Modifier, context: MainActivity? = nu
         } catch (failure: Exception) { error = tr(R.string.ps_ui_04, failure.message.orEmpty()) }
     }
 
-    LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 80.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 120.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
         item {
             IPGroupBox(title = tr(R.string.ps_ui_05)) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -119,13 +121,24 @@ fun PrivateServerPage(modifier: Modifier = Modifier, context: MainActivity? = nu
         }
         item {
             IPButton(text = tr(R.string.ps_ui_13), onClick = { adding = true; error = null },
-                enabled = context != null, modifier = Modifier.fillMaxWidth().height(44.dp))
+                enabled = context != null, modifier = Modifier.widthIn(max = 500.dp).fillMaxWidth().height(44.dp))
         }
-        item { if (deletionStatus.isNotEmpty()) Text(deletionStatus, style = MaterialTheme.typography.bodySmall) }
-        item { error?.let { Text(it, color = MaterialTheme.colorScheme.error) } }
+        item {
+            if (deletionStatus.isNotEmpty()) {
+                Text(deletionStatus, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.widthIn(max = 500.dp).fillMaxWidth())
+            }
+        }
+        item {
+            error?.let {
+                Text(it, color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.widthIn(max = 500.dp).fillMaxWidth())
+            }
+        }
         if (selected == null) item {
             Text(tr(R.string.ps_ui_14),
-                style = MaterialTheme.typography.bodySmall)
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.widthIn(max = 500.dp).fillMaxWidth())
         }
     }
 
