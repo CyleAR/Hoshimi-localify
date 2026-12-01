@@ -5225,9 +5225,218 @@ namespace HoshimiLocal::HookMain {
         ShowcasePhotoShootingScreenPresenter_ResetCameraRender_Orig(self, method);
     }
 
+    void FitCapturePreviewRawImage(void* view, const char* ns, const char* className,
+                                   const char* rawImageFieldName, void* texture) {
+        if (!Config::unlockLiveAspectRatio || !unlockedPhotographyActive.load(std::memory_order_relaxed)) return;
+        if (!view || !texture || !IsNativeObjectAlive(view) || !IsNativeObjectAlive(texture)) return;
+
+        auto klass = Il2cppUtils::GetClass("Assembly-CSharp.dll", ns, className);
+        auto field = klass ? klass->Get<UnityResolve::Field>(rawImageFieldName) : nullptr;
+        if (!field) return;
+        auto rawImage = Il2cppUtils::ClassGetFieldValue<void*>(view, field);
+        if (!rawImage || !IsNativeObjectAlive(rawImage)) return;
+
+        static auto getWidth = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Texture", "get_width");
+        static auto getHeight = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Texture", "get_height");
+        static auto getGameObject = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Component", "get_gameObject");
+        static auto getComponent = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Component", "GetComponent", {"System.Type"});
+        static auto fitterClass = Il2cppUtils::GetClass("UnityEngine.UI.dll", "UnityEngine.UI", "AspectRatioFitter");
+        static auto uiContentAreaClass = Il2cppUtils::GetClass("quaunity-ui.Runtime.dll", "Qua.UI", "UIContentArea");
+        static auto rectTransformClass = Il2cppUtils::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "RectTransform");
+        static auto setPivot = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "RectTransform", "set_pivot");
+        static auto setAspectMode = Il2cppUtils::GetMethod("UnityEngine.UI.dll", "UnityEngine.UI", "AspectRatioFitter", "set_aspectMode");
+        static auto setAspectRatio = Il2cppUtils::GetMethod("UnityEngine.UI.dll", "UnityEngine.UI", "AspectRatioFitter", "set_aspectRatio");
+        static auto setBehaviourEnabled = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Behaviour", "set_enabled");
+        if (!getWidth || !getHeight || !getGameObject || !getComponent || !fitterClass || !setAspectMode || !setAspectRatio) return;
+
+        const int texW = getWidth->Invoke<int>(texture);
+        const int texH = getHeight->Invoke<int>(texture);
+        if (texW <= 0 || texH <= 0) return;
+        const float texAspect = static_cast<float>(texW) / static_cast<float>(texH);
+
+        auto go = getGameObject->Invoke<void*>(rawImage);
+        if (!go || !IsNativeObjectAlive(go)) return;
+
+        if (uiContentAreaClass && setBehaviourEnabled) {
+            if (auto uiAreaType = uiContentAreaClass->GetType()) {
+                if (auto uiArea = getComponent->Invoke<void*>(rawImage, uiAreaType);
+                    uiArea && IsNativeObjectAlive(uiArea)) {
+                    setBehaviourEnabled->Invoke<void>(uiArea, false);
+                }
+            }
+        }
+        if (rectTransformClass && setPivot) {
+            if (auto rtType = rectTransformClass->GetType()) {
+                if (auto rt = getComponent->Invoke<void*>(rawImage, rtType);
+                    rt && IsNativeObjectAlive(rt)) {
+                    setPivot->Invoke<void>(rt, UnityResolve::UnityType::Vector2{0.5f, 0.5f});
+                }
+            }
+        }
+
+        static auto addComponent = Il2cppUtils::GetMethod(
+                "UnityEngine.CoreModule.dll", "UnityEngine", "GameObject", "AddComponent", {"System.Type"});
+        auto fitterType = fitterClass->GetType();
+        if (!fitterType) return;
+        auto fitter = getComponent->Invoke<void*>(rawImage, fitterType);
+        if ((!fitter || !IsNativeObjectAlive(fitter)) && addComponent) {
+            fitter = addComponent->Invoke<void*>(go, fitterType);
+        }
+        if (!fitter || !IsNativeObjectAlive(fitter)) return;
+
+        setAspectMode->Invoke<void>(fitter, 3); // AspectMode.FitInParent
+        setAspectRatio->Invoke<void>(fitter, texAspect);
+        if (setBehaviourEnabled) setBehaviourEnabled->Invoke<void>(fitter, true);
+
+        if (Config::dbgMode) {
+            Log::DebugFmt("UnlockLiveAspectRatio[CapturePreview]: %s.%s tex=%dx%d aspect=%.4f",
+                          className, rawImageFieldName, texW, texH, texAspect);
+        }
+    }
+
+    static std::unordered_map<void*, void*> fixedTextureBackdrops;
+
+    void SetFixedTextureBackdropActive(void* view, bool active) {
+        if (!view || !IsNativeObjectAlive(view)) return;
+        static auto setActive = Il2cppUtils::GetMethod(
+                "UnityEngine.CoreModule.dll", "UnityEngine", "GameObject", "SetActive", {"System.Boolean"});
+        if (!setActive) return;
+
+        auto it = fixedTextureBackdrops.find(view);
+        void* backdrop = (it != fixedTextureBackdrops.end() && it->second && IsNativeObjectAlive(it->second))
+                ? it->second : nullptr;
+
+        if (!active) {
+            if (backdrop) {
+                setActive->Invoke<void>(backdrop, false);
+            } else if (it != fixedTextureBackdrops.end()) {
+                fixedTextureBackdrops.erase(it);
+            }
+            return;
+        }
+
+        if (!Config::unlockLiveAspectRatio || !unlockedPhotographyActive.load(std::memory_order_relaxed)) return;
+
+        auto viewClass = Il2cppUtils::GetClass("Assembly-CSharp.dll", "Solis.Photography", "PhotographyMainContentView");
+        auto fixedField = viewClass ? viewClass->Get<UnityResolve::Field>("_fixedTexture") : nullptr;
+        auto fixedRawImage = fixedField ? Il2cppUtils::ClassGetFieldValue<void*>(view, fixedField) : nullptr;
+        if (!fixedRawImage || !IsNativeObjectAlive(fixedRawImage)) return;
+
+        static auto getTransform = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Component", "get_transform");
+        static auto goGetTransform = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject", "get_transform");
+        static auto getParent = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Transform", "get_parent");
+        static auto setParent = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Transform", "SetParent",
+                                                       {"UnityEngine.Transform", "System.Boolean"});
+        static auto getSiblingIndex = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Transform", "GetSiblingIndex");
+        static auto setSiblingIndex = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Transform", "SetSiblingIndex",
+                                                             {"System.Int32"});
+        static auto addComponent = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject", "AddComponent",
+                                                          {"System.Type"});
+        static auto getComponent = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Component", "GetComponent",
+                                                          {"System.Type"});
+        static auto gameObjectClass = Il2cppUtils::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject");
+        static auto rectTransformClass = Il2cppUtils::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "RectTransform");
+        static auto imageClass = Il2cppUtils::GetClass("UnityEngine.UI.dll", "UnityEngine.UI", "Image");
+        static auto setAnchorMin = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "RectTransform", "set_anchorMin");
+        static auto setAnchorMax = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "RectTransform", "set_anchorMax");
+        static auto setOffsetMin = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "RectTransform", "set_offsetMin");
+        static auto setOffsetMax = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "RectTransform", "set_offsetMax");
+        static auto setLocalScale = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Transform", "set_localScale");
+        static auto setColor = Il2cppUtils::GetMethod("UnityEngine.UI.dll", "UnityEngine.UI", "Graphic", "set_color",
+                                                      {"UnityEngine.Color"});
+        static auto setRaycastTarget = Il2cppUtils::GetMethod("UnityEngine.UI.dll", "UnityEngine.UI", "Graphic", "set_raycastTarget",
+                                                              {"System.Boolean"});
+
+        if (!getTransform || !goGetTransform || !getParent || !setParent || !addComponent ||
+            !gameObjectClass || !rectTransformClass || !imageClass) {
+            return;
+        }
+
+        auto fixedTransform = getTransform->Invoke<void*>(fixedRawImage);
+        auto parentTransform = fixedTransform && IsNativeObjectAlive(fixedTransform)
+                ? getParent->Invoke<void*>(fixedTransform) : nullptr;
+        if (!parentTransform || !IsNativeObjectAlive(parentTransform)) return;
+
+        if (!backdrop) {
+            auto go = UnityResolve::Invoke<void*>("il2cpp_object_new", gameObjectClass->address);
+            if (!go) return;
+            UnityResolve::UnityType::GameObject::Create(
+                    static_cast<UnityResolve::UnityType::GameObject*>(go), "HoshimiFixedTextureBackdrop");
+            if (!IsNativeObjectAlive(go)) return;
+
+            auto rtType = rectTransformClass->GetType();
+            auto imgType = imageClass->GetType();
+            if (!rtType || !imgType) return;
+
+            auto rt = addComponent->Invoke<void*>(go, rtType);
+            auto img = addComponent->Invoke<void*>(go, imgType);
+            if (!rt || !img || !IsNativeObjectAlive(rt) || !IsNativeObjectAlive(img)) return;
+
+            setParent->Invoke<void>(rt, parentTransform, false);
+            if (setAnchorMin) setAnchorMin->Invoke<void>(rt, UnityResolve::UnityType::Vector2{0.0f, 0.0f});
+            if (setAnchorMax) setAnchorMax->Invoke<void>(rt, UnityResolve::UnityType::Vector2{1.0f, 1.0f});
+            if (setOffsetMin) setOffsetMin->Invoke<void>(rt, UnityResolve::UnityType::Vector2{0.0f, 0.0f});
+            if (setOffsetMax) setOffsetMax->Invoke<void>(rt, UnityResolve::UnityType::Vector2{0.0f, 0.0f});
+            if (setLocalScale) setLocalScale->Invoke<void>(rt, UnityResolve::UnityType::Vector3{1.0f, 1.0f, 1.0f});
+            if (setColor) setColor->Invoke<void>(img, UnityResolve::UnityType::Color{0.0f, 0.0f, 0.0f, 1.0f});
+            if (setRaycastTarget) setRaycastTarget->Invoke<void>(img, false);
+
+            backdrop = go;
+            fixedTextureBackdrops[view] = backdrop;
+        }
+
+        auto backdropTransform = goGetTransform->Invoke<void*>(backdrop);
+        if (backdropTransform && IsNativeObjectAlive(backdropTransform) && getSiblingIndex && setSiblingIndex) {
+            const int fixedIdx = getSiblingIndex->Invoke<int>(fixedTransform);
+            const int backdropIdx = getSiblingIndex->Invoke<int>(backdropTransform);
+            if (backdropIdx > fixedIdx) {
+                setSiblingIndex->Invoke<void>(backdropTransform, fixedIdx);
+            }
+        }
+        setActive->Invoke<void>(backdrop, true);
+    }
+
     DEFINE_HOOK(void, PhotographyMainContentView_Initialize, (void* self, void* method)) {
         PhotographyMainContentView_Initialize_Orig(self, method);
         HidePhotographyBackFrame(self, "PhotographyMainContentView");
+        SetFixedTextureBackdropActive(self, false);
+    }
+
+    DEFINE_HOOK(void, PhotographyMainContentView_AddManualCaptureImage, (void* self, void* texture, void* method)) {
+        PhotographyMainContentView_AddManualCaptureImage_Orig(self, texture, method);
+        FitCapturePreviewRawImage(self, "Solis.Photography", "PhotographyMainContentView", "_captureImage", texture);
+    }
+
+    DEFINE_HOOK(void, PhotographyMainContentView_AddEntrustCaptureImage, (void* self, void* texture, void* method)) {
+        PhotographyMainContentView_AddEntrustCaptureImage_Orig(self, texture, method);
+        FitCapturePreviewRawImage(self, "Solis.Photography", "PhotographyMainContentView", "_fixedTexture", texture);
+        SetFixedTextureBackdropActive(self, true);
+    }
+
+    DEFINE_HOOK(void, PhotographyMainContentView_SetFixedTexture, (void* self, void* texture, void* method)) {
+        PhotographyMainContentView_SetFixedTexture_Orig(self, texture, method);
+        FitCapturePreviewRawImage(self, "Solis.Photography", "PhotographyMainContentView", "_fixedTexture", texture);
+        SetFixedTextureBackdropActive(self, false);
+    }
+
+    DEFINE_HOOK(void, PhotographyMainContentView_HideFixedTexture, (void* self, void* method)) {
+        SetFixedTextureBackdropActive(self, false);
+        PhotographyMainContentView_HideFixedTexture_Orig(self, method);
+    }
+
+    DEFINE_HOOK(void, PhotographyMainContentView_HideCaptureUI, (void* self, void* method)) {
+        SetFixedTextureBackdropActive(self, false);
+        PhotographyMainContentView_HideCaptureUI_Orig(self, method);
+    }
+
+    DEFINE_HOOK(void, CompanyExcursionScreenView_ShowManualCaptureImage, (void* self, void* texture, void* method)) {
+        CompanyExcursionScreenView_ShowManualCaptureImage_Orig(self, texture, method);
+        FitCapturePreviewRawImage(self, "Solis.OutGame", "CompanyExcursionScreenView", "_captureImage", texture);
+    }
+
+    DEFINE_HOOK(void, ShowcasePhotoShootingScreenView_ShowManualCaptureImage, (void* self, void* texture, void* method)) {
+        ShowcasePhotoShootingScreenView_ShowManualCaptureImage_Orig(self, texture, method);
+        FitCapturePreviewRawImage(self, "Solis.OutGame", "ShowcasePhotoShootingScreenView", "_captureImage", texture);
     }
 
     DEFINE_HOOK(void, Photography360LiveContentView_Initialize, (void* self, bool isPreview, void* method)) {
@@ -6844,6 +7053,27 @@ namespace HoshimiLocal::HookMain {
         ADD_HOOK(PhotographyMainContentView_Initialize,
                  Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
                                                "PhotographyMainContentView", "Initialize"));
+        ADD_HOOK(PhotographyMainContentView_AddManualCaptureImage,
+                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
+                                               "PhotographyMainContentView", "AddManualCaptureImage"));
+        ADD_HOOK(PhotographyMainContentView_AddEntrustCaptureImage,
+                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
+                                               "PhotographyMainContentView", "AddEntrustCaptureImage"));
+        ADD_HOOK(PhotographyMainContentView_SetFixedTexture,
+                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
+                                               "PhotographyMainContentView", "SetFixedTexture"));
+        ADD_HOOK(PhotographyMainContentView_HideFixedTexture,
+                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
+                                               "PhotographyMainContentView", "HideFixedTexture"));
+        ADD_HOOK(PhotographyMainContentView_HideCaptureUI,
+                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
+                                               "PhotographyMainContentView", "HideCaptureUI"));
+        ADD_HOOK(CompanyExcursionScreenView_ShowManualCaptureImage,
+                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.OutGame",
+                                               "CompanyExcursionScreenView", "ShowManualCaptureImage"));
+        ADD_HOOK(ShowcasePhotoShootingScreenView_ShowManualCaptureImage,
+                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.OutGame",
+                                               "ShowcasePhotoShootingScreenView", "ShowManualCaptureImage"));
         ADD_HOOK(Photography360LiveContentView_Initialize,
                  Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
                                                "Photography360LiveContentView", "Initialize"));
