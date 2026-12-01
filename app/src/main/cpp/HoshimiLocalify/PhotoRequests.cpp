@@ -2147,11 +2147,13 @@ namespace {
         int unlockedExistingCount = 0;
         int injectedCount = 0;
 
+        void* poolItem = nullptr;
         for (auto item : Items(activitiesList)) {
             if (!item) continue;
             const auto id = Text(item, "get_PhotoActivityId");
             if (id.empty()) continue;
             serverPresentIds.insert(id);
+            if (id == "photo_activity-pool") poolItem = item;
             const bool unlocked = Get<bool>(item, "get_IsUnlocked");
             if (unlocked) {
                 auto master = Find("get_PhotoActivityMaster", id);
@@ -2183,6 +2185,15 @@ namespace {
         }
 
         if (Config::unlockAllPhotoActivity) {
+            const bool hasPoolMikuMaster = Find("get_PhotoActivityMaster", "photo_activity-pool-miku") != nullptr;
+            if (poolItem && hasPoolMikuMaster && !serverPresentIds.contains("photo_activity-pool-miku")) {
+                if (SetText(poolItem, "set_PhotoActivityId", "photo_activity-pool-miku") &&
+                    Set<bool>(poolItem, "set_IsUnlocked", true)) {
+                    serverPresentIds.insert("photo_activity-pool-miku");
+                    hiddenIds.insert("photo_activity-pool-miku");
+                }
+            }
+
             auto master = Master("get_PhotoActivityMaster");
             auto getAllMethod = MethodOf(master, "GetAllWithSortByKey", 1);
             static auto apiPhotoActivityClass = Il2cppUtils::GetClass(
@@ -2195,6 +2206,7 @@ namespace {
                     if (!masterAct) continue;
                     const auto id = Text(masterAct, "get_Id");
                     if (id.empty() || serverPresentIds.contains(id)) continue;
+                    if (id == "photo_activity-pool" && hasPoolMikuMaster) continue;
                     const int type = Get<int>(masterAct, "get_Type");
                     if (type == 0) continue;
                     if (!Get(masterAct, "get_Stage")) continue;
