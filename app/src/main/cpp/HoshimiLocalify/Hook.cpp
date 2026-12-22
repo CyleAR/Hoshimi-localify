@@ -737,25 +737,59 @@ namespace HoshimiLocal::HookMain {
         return fontAsset && materialField ? Il2cppUtils::ClassGetFieldValue<void*>(fontAsset, materialField) : nullptr;
     }
 
-    // Outline and shadow sizes scale with padding / point size, and the bundle ships with a smaller ratio than the
-    // built-in Korean font (9/80 vs 5/34). Only valid while the atlas is still empty.
-    void MatchRuntimeFontPaddingToBuiltin(void* fontAsset) {
-        constexpr int padding = 12;  // 12/80
+    // The bundle ships with an 8192 atlas at 80pt, which takes 64MB each in RAM and on the GPU. At 48pt all characters
+    // of the translation data fill about half of a 4096 atlas (16MB), still sharper than the built-in font (34pt).
+    // Outline and shadow sizes scale with padding / point size; the padding matches the built-in font (7/48 vs 5/34).
+    // Only valid while the atlas is still empty.
+    void ConfigureRuntimeFontAtlas(void* fontAsset) {
+        constexpr int atlasSize = 4096;
+        constexpr int pointSize = 48;
+        constexpr int padding = 7;
         static auto fontKlass = Il2cppUtils::GetClass("Unity.TextMeshPro.dll", "TMPro", "TMP_FontAsset");
-        static auto paddingField = fontKlass ? fontKlass->Get<UnityResolve::Field>("m_AtlasPadding") : nullptr;
-        static auto glyphTableField = fontKlass ? fontKlass->Get<UnityResolve::Field>("m_GlyphTable") : nullptr;
+        static auto field = [](const char* name) {
+            return fontKlass ? fontKlass->Get<UnityResolve::Field>(name) : nullptr;
+        };
+        static auto paddingField = field("m_AtlasPadding");
+        static auto widthField = field("m_AtlasWidth");
+        static auto heightField = field("m_AtlasHeight");
+        static auto faceInfoField = field("m_FaceInfo");
+        static auto glyphTableField = field("m_GlyphTable");
+        static auto ClearFontAssetData = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll", "TMPro",
+                                                                "TMP_FontAsset", "ClearFontAssetData");
         static auto SetFloat = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Material",
                                                       "SetFloat", {"System.String", "System.Single"});
         auto material = GetFontAssetMaterial(fontAsset);
-        if (!paddingField || !glyphTableField || !SetFloat || !material) return;
+        if (!paddingField || !widthField || !heightField || !faceInfoField || !glyphTableField ||
+            !ClearFontAssetData || !SetFloat || !material) {
+            Log::ErrorFmt("[Font] Could not configure the runtime Korean font atlas");
+            return;
+        }
 
         auto glyphTable = Il2cppUtils::ClassGetFieldValue<void*>(fontAsset, glyphTableField);
         if (!glyphTable || Il2cppUtils::Tools::CSListEditor<void*>(glyphTable).get_Count() != 0) {
-            Log::InfoFmt("[Font] Runtime Korean font already has glyphs; keeping its atlas padding");
+            Log::InfoFmt("[Font] Runtime Korean font already has glyphs; keeping its atlas");
             return;
         }
+
+        // FaceInfo: every metric is in units of the point size, except for the scales and the units per em.
+        auto* faceInfo = reinterpret_cast<char*>(fontAsset) + faceInfoField->offset;
+        auto& facePointSize = *reinterpret_cast<int*>(faceInfo + 0x18);
+        if (facePointSize <= 0) return;
+        const float ratio = static_cast<float>(pointSize) / static_cast<float>(facePointSize);
+        for (const int offset : {0x24, 0x28, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x44, 0x4C, 0x50, 0x54, 0x58, 0x5C}) {
+            *reinterpret_cast<float*>(faceInfo + offset) *= ratio;
+        }
+        facePointSize = pointSize;
+
         Il2cppUtils::ClassSetFieldValue(fontAsset, paddingField, padding);
+        Il2cppUtils::ClassSetFieldValue(fontAsset, widthField, atlasSize);
+        Il2cppUtils::ClassSetFieldValue(fontAsset, heightField, atlasSize);
         SetFloat->Invoke<void>(material, Il2cppString::New("_GradientScale"), static_cast<float>(padding + 1));
+        SetFloat->Invoke<void>(material, Il2cppString::New("_TextureWidth"), static_cast<float>(atlasSize));
+        SetFloat->Invoke<void>(material, Il2cppString::New("_TextureHeight"), static_cast<float>(atlasSize));
+        // Resets the free area of the atlas, which the bundle stores for 8192.
+        ClearFontAssetData->Invoke<void>(fontAsset, false);
+        Log::InfoFmt("[Font] Runtime Korean font atlas: %d at %dpt", atlasSize, pointSize);
     }
 
     // Gives a text that uses the runtime font the style of sourceMaterial. TMP clones the game's material (shader,
@@ -918,7 +952,7 @@ namespace HoshimiLocal::HookMain {
             }, &runtimeKoreanFontBundle);
             if (!asset) return nullptr;
             runtimeKoreanFontAsset = asset;
-            MatchRuntimeFontPaddingToBuiltin(runtimeKoreanFontAsset);
+            ConfigureRuntimeFontAtlas(runtimeKoreanFontAsset);
             runtimeKoreanFontNextLoadAttempt = {};
             fallbackRegistered = false;
             InjectKoreanFallbackIntoObservedFonts("RuntimeKoreanFontBundle.LoadAsset");
