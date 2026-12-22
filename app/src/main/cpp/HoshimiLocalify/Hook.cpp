@@ -81,6 +81,22 @@ void UnHookAll() {
     }
 }*/
 
+// Built by tools/build_dash_font.py.
+extern "C" const uint8_t dashFontBundleStart[];
+extern "C" const uint8_t dashFontBundleEnd[];
+__asm__(
+        ".pushsection .rodata\n"
+        ".balign 16\n"
+        ".hidden dashFontBundleStart\n"
+        ".hidden dashFontBundleEnd\n"
+        ".globl dashFontBundleStart\n"
+        ".globl dashFontBundleEnd\n"
+        "dashFontBundleStart:\n"
+        ".incbin \"" HOSHIMI_DASH_FONT_BUNDLE "\"\n"
+        "dashFontBundleEnd:\n"
+        ".popsection\n"
+);
+
 namespace HoshimiLocal::HookMain {
     std::atomic<bool> clearUserDataRequested{false};
     std::atomic<int> clearUserDataResult{0};
@@ -694,6 +710,8 @@ namespace HoshimiLocal::HookMain {
     void* koPatchedFontAsset = nullptr;
     void* runtimeKoreanFontAsset = nullptr;
     void* runtimeKoreanFontBundle = nullptr;
+    void* dashFontAsset = nullptr;
+    bool dashFontReady = false;
     std::chrono::steady_clock::time_point runtimeKoreanFontNextLoadAttempt{};
     bool fallbackRegistered = false;
     void* solisFontAsset = nullptr;
@@ -813,6 +831,53 @@ namespace HoshimiLocal::HookMain {
         Log::InfoFmt("[Font] Korean font activation complete (SourceSansPro-Regular SDF)");
     }
 
+    void* LoadFontAssetFromBundle(const void* data, size_t size, std::initializer_list<const char*> assetNames,
+                                  void** bundle) {
+        static auto byteKlass = Il2cppUtils::GetClass("mscorlib.dll", "System", "Byte");
+        if (!byteKlass) return nullptr;
+        auto il2cppBytes = UnityResolve::UnityType::Array<uint8_t>::New(byteKlass, size);
+        std::memcpy(reinterpret_cast<void*>(il2cppBytes->GetData()), data, size);
+
+        using LoadFromMemoryInternal_t = void* (*)(void*, uint32_t);
+        static auto LoadFromMemory_Internal = reinterpret_cast<LoadFromMemoryInternal_t>(
+                Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundle::LoadFromMemory_Internal(System.Byte[],System.UInt32)"));
+        if (!LoadFromMemory_Internal) {
+            LoadFromMemory_Internal = reinterpret_cast<LoadFromMemoryInternal_t>(
+                    Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundle::LoadFromMemory_Internal(System.Byte[])"));
+        }
+        using LoadAssetInternal_t = void* (*)(void*, void*, void*);
+        static auto LoadAsset_Internal = reinterpret_cast<LoadAssetInternal_t>(
+                Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundle::LoadAsset_Internal(System.String,System.Type)"));
+        if (!LoadFromMemory_Internal || !LoadAsset_Internal) {
+            Log::ErrorFmt("[Font] AssetBundle icalls not found");
+            return nullptr;
+        }
+
+        static auto tmpFontKlass = Il2cppUtils::GetClass("Unity.TextMeshPro.dll", "TMPro", "TMP_FontAsset");
+        void* assetType = tmpFontKlass ? tmpFontKlass->GetType() : nullptr;
+        if (!assetType) {
+            Log::ErrorFmt("[Font] TMP_FontAsset System.Type not available");
+            return nullptr;
+        }
+
+        *bundle = LoadFromMemory_Internal(il2cppBytes, 0);
+        if (!*bundle) {
+            Log::ErrorFmt("[Font] AssetBundle.LoadFromMemory_Internal returned null");
+            return nullptr;
+        }
+        MarkReplacementAssetPersistent(*bundle);
+
+        for (const auto name : assetNames) {
+            auto asset = LoadAsset_Internal(*bundle, Il2cppString::New(name), assetType);
+            if (!asset) continue;
+            MarkReplacementAssetPersistent(asset);
+            Log::InfoFmt("[Font] TMP_FontAsset loaded from bundle: %s", name);
+            return asset;
+        }
+        Log::ErrorFmt("[Font] TMP_FontAsset was not found in font bundle");
+        return nullptr;
+    }
+
     void* GetKoreanFontAsset() {
         if (Config::useRuntimeKoreanFont) {
             if (runtimeKoreanFontAsset && IsNativeObjectAlive(runtimeKoreanFontAsset)) {
@@ -845,67 +910,19 @@ namespace HoshimiLocal::HookMain {
                 return nullptr;
             }
 
-            static auto byteKlass = Il2cppUtils::GetClass("mscorlib.dll", "System", "Byte");
-            if (!byteKlass) return nullptr;
-            auto il2cppBytes = UnityResolve::UnityType::Array<uint8_t>::New(byteKlass, bytes.size());
-            std::memcpy(reinterpret_cast<void*>(il2cppBytes->GetData()), bytes.data(), bytes.size());
-
-            using LoadFromMemoryInternal_t = void* (*)(void*, uint32_t);
-            static auto LoadFromMemory_Internal = reinterpret_cast<LoadFromMemoryInternal_t>(
-                    Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundle::LoadFromMemory_Internal(System.Byte[],System.UInt32)"));
-            if (!LoadFromMemory_Internal) {
-                LoadFromMemory_Internal = reinterpret_cast<LoadFromMemoryInternal_t>(
-                        Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundle::LoadFromMemory_Internal(System.Byte[])"));
-            }
-            if (!LoadFromMemory_Internal) {
-                Log::ErrorFmt("[Font] AssetBundle.LoadFromMemory_Internal icall not found");
-                return nullptr;
-            }
-
-            runtimeKoreanFontBundle = LoadFromMemory_Internal(il2cppBytes, 0);
-            if (!runtimeKoreanFontBundle) {
-                Log::ErrorFmt("[Font] AssetBundle.LoadFromMemory_Internal returned null");
-                return nullptr;
-            }
-            MarkReplacementAssetPersistent(runtimeKoreanFontBundle);
-
-            using LoadAssetInternal_t = void* (*)(void*, void*, void*);
-            static auto LoadAsset_Internal = reinterpret_cast<LoadAssetInternal_t>(
-                    Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundle::LoadAsset_Internal(System.String,System.Type)"));
-            if (!LoadAsset_Internal) {
-                Log::ErrorFmt("[Font] AssetBundle.LoadAsset_Internal icall not found");
-                return nullptr;
-            }
-
-            static auto tmpFontKlass = Il2cppUtils::GetClass("Unity.TextMeshPro.dll", "TMPro", "TMP_FontAsset");
-            static auto unityObjectKlass = Il2cppUtils::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Object");
-            void* assetType = tmpFontKlass ? tmpFontKlass->GetType() : (unityObjectKlass ? unityObjectKlass->GetType() : nullptr);
-            if (!assetType) {
-                Log::ErrorFmt("[Font] TMP_FontAsset/Object System.Type not available");
-                return nullptr;
-            }
-
-            const char* assetNames[] = {
+            auto asset = LoadFontAssetFromBundle(bytes.data(), bytes.size(), {
                     "PretendardJP-SemiBold SDF",
                     "PretendardJP-SemiBold SDF.asset",
                     "PretendardJP-SemiBold",
                     "koreanfont"
-            };
-            for (const auto name : assetNames) {
-                auto asset = LoadAsset_Internal(runtimeKoreanFontBundle, Il2cppString::New(name), assetType);
-                if (!asset) continue;
-                runtimeKoreanFontAsset = asset;
-                MarkReplacementAssetPersistent(runtimeKoreanFontAsset);
-                MatchRuntimeFontPaddingToBuiltin(runtimeKoreanFontAsset);
-                runtimeKoreanFontNextLoadAttempt = {};
-                fallbackRegistered = false;
-                Log::InfoFmt("[Font] Runtime Korean TMP_FontAsset loaded from bundle: %s", name);
-                InjectKoreanFallbackIntoObservedFonts("RuntimeKoreanFontBundle.LoadAsset");
-                return runtimeKoreanFontAsset;
-            }
-
-            Log::ErrorFmt("[Font] TMP_FontAsset was not found in runtime Korean font bundle");
-            return nullptr;
+            }, &runtimeKoreanFontBundle);
+            if (!asset) return nullptr;
+            runtimeKoreanFontAsset = asset;
+            MatchRuntimeFontPaddingToBuiltin(runtimeKoreanFontAsset);
+            runtimeKoreanFontNextLoadAttempt = {};
+            fallbackRegistered = false;
+            InjectKoreanFallbackIntoObservedFonts("RuntimeKoreanFontBundle.LoadAsset");
+            return runtimeKoreanFontAsset;
         }
 
         if (koPatchedFontAsset && IsNativeObjectAlive(koPatchedFontAsset)) {
@@ -977,10 +994,35 @@ namespace HoshimiLocal::HookMain {
         return InsertFontAssetFallback(list, koFont, target, true);
     }
 
+    // The game turns the dashes of story texts into U+2E3A, which only existed in the font that the Korean font
+    // replaces. Draws it (and U+2E3B) with a small font of its own, placed behind the Korean font.
+    void AttachDashFont(void* koFont) {
+        static bool attempted = false;
+        if (!attempted) {
+            attempted = true;
+            void* bundle = nullptr;
+            auto asset = LoadFontAssetFromBundle(dashFontBundleStart, dashFontBundleEnd - dashFontBundleStart,
+                                                 {"HoshimiDash SDF"}, &bundle);
+            static auto TryAddCharacters = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll", "TMPro",
+                                                                  "TMP_FontAsset", "TryAddCharacters",
+                                                                  {"System.String", "System.Boolean"});
+            if (asset && TryAddCharacters &&
+                TryAddCharacters->Invoke<bool>(asset, Il2cppString::New("\xE2\xB8\xBA\xE2\xB8\xBB"), false)) {
+                dashFontAsset = asset;
+            } else {
+                Log::ErrorFmt("[Font] Dash font is not usable; long dashes are shortened instead");
+            }
+        }
+        dashFontReady = dashFontAsset && IsNativeObjectAlive(dashFontAsset) &&
+                        InsertFontAssetFallback(GetOrCreateFallbackTable(koFont), dashFontAsset, "dash font", false);
+        if (dashFontReady) Log::InfoFmt("[Font] Dash font attached to the Korean font");
+    }
+
     void RegisterKoreanFontFallback() {
         if (fallbackRegistered) return;
         auto koFont = GetKoreanFontAsset();
         if (!koFont) return;
+        AttachDashFont(koFont);
 
         static auto get_fallbackFontAssets = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll", "TMPro",
                                                                     "TMP_Settings", "get_fallbackFontAssets");
@@ -1114,8 +1156,8 @@ namespace HoshimiLocal::HookMain {
         }
         pos = 0;
 
-        // 스토리창 범인: U+2E3A (Two-Em Dash, \xE2\xB8\xBA) 를 Em Dash(—) 하나로 치환
-        while ((pos = text.find("\xE2\xB8\xBA", pos)) != std::string::npos) {
+        // 스토리창 범인: U+2E3A (Two-Em Dash, \xE2\xB8\xBA). 전용 폰트를 못 쓰면 Em Dash(—) 하나로 치환
+        while (!dashFontReady && (pos = text.find("\xE2\xB8\xBA", pos)) != std::string::npos) {
             text.replace(pos, 3, "\xE2\x80\x94");
             pos += 3;
         }

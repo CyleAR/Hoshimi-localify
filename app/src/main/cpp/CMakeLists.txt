@@ -54,6 +54,12 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         HoshimiLocalify/string_parser/DictionaryPatterns.cpp
         )
 
+# Embedded into Hook.cpp with .incbin.
+set(DASH_FONT_BUNDLE "${CMAKE_SOURCE_DIR}/HoshimiLocalify/font/dashfont.bundle")
+set_source_files_properties(HoshimiLocalify/Hook.cpp PROPERTIES
+        COMPILE_DEFINITIONS "HOSHIMI_DASH_FONT_BUNDLE=\"${DASH_FONT_BUNDLE}\""
+        OBJECT_DEPENDS "${DASH_FONT_BUNDLE}")
+
 target_link_libraries(${CMAKE_PROJECT_NAME} xdl::xdl)
 target_link_libraries(${CMAKE_PROJECT_NAME} shadowhook::shadowhook)
 
