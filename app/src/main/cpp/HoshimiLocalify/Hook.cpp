@@ -5225,6 +5225,8 @@ namespace HoshimiLocal::HookMain {
         ShowcasePhotoShootingScreenPresenter_ResetCameraRender_Orig(self, method);
     }
 
+    // Only for the AUTO still, which covers the screen. The manual preview (_captureImage) is a small thumbnail
+    // whose own layout already matches the 16:9 photo; FitInParent would blow it up to the whole screen.
     void FitCapturePreviewRawImage(void* view, const char* ns, const char* className,
                                    const char* rawImageFieldName, void* texture) {
         if (!Config::unlockLiveAspectRatio || !unlockedPhotographyActive.load(std::memory_order_relaxed)) return;
@@ -5402,11 +5404,6 @@ namespace HoshimiLocal::HookMain {
         SetFixedTextureBackdropActive(self, false);
     }
 
-    DEFINE_HOOK(void, PhotographyMainContentView_AddManualCaptureImage, (void* self, void* texture, void* method)) {
-        PhotographyMainContentView_AddManualCaptureImage_Orig(self, texture, method);
-        FitCapturePreviewRawImage(self, "Solis.Photography", "PhotographyMainContentView", "_captureImage", texture);
-    }
-
     DEFINE_HOOK(void, PhotographyMainContentView_AddEntrustCaptureImage, (void* self, void* texture, void* method)) {
         PhotographyMainContentView_AddEntrustCaptureImage_Orig(self, texture, method);
         FitCapturePreviewRawImage(self, "Solis.Photography", "PhotographyMainContentView", "_fixedTexture", texture);
@@ -5427,16 +5424,6 @@ namespace HoshimiLocal::HookMain {
     DEFINE_HOOK(void, PhotographyMainContentView_HideCaptureUI, (void* self, void* method)) {
         SetFixedTextureBackdropActive(self, false);
         PhotographyMainContentView_HideCaptureUI_Orig(self, method);
-    }
-
-    DEFINE_HOOK(void, CompanyExcursionScreenView_ShowManualCaptureImage, (void* self, void* texture, void* method)) {
-        CompanyExcursionScreenView_ShowManualCaptureImage_Orig(self, texture, method);
-        FitCapturePreviewRawImage(self, "Solis.OutGame", "CompanyExcursionScreenView", "_captureImage", texture);
-    }
-
-    DEFINE_HOOK(void, ShowcasePhotoShootingScreenView_ShowManualCaptureImage, (void* self, void* texture, void* method)) {
-        ShowcasePhotoShootingScreenView_ShowManualCaptureImage_Orig(self, texture, method);
-        FitCapturePreviewRawImage(self, "Solis.OutGame", "ShowcasePhotoShootingScreenView", "_captureImage", texture);
     }
 
     DEFINE_HOOK(void, Photography360LiveContentView_Initialize, (void* self, bool isPreview, void* method)) {
@@ -7053,9 +7040,6 @@ namespace HoshimiLocal::HookMain {
         ADD_HOOK(PhotographyMainContentView_Initialize,
                  Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
                                                "PhotographyMainContentView", "Initialize"));
-        ADD_HOOK(PhotographyMainContentView_AddManualCaptureImage,
-                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
-                                               "PhotographyMainContentView", "AddManualCaptureImage"));
         ADD_HOOK(PhotographyMainContentView_AddEntrustCaptureImage,
                  Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
                                                "PhotographyMainContentView", "AddEntrustCaptureImage"));
@@ -7068,12 +7052,6 @@ namespace HoshimiLocal::HookMain {
         ADD_HOOK(PhotographyMainContentView_HideCaptureUI,
                  Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
                                                "PhotographyMainContentView", "HideCaptureUI"));
-        ADD_HOOK(CompanyExcursionScreenView_ShowManualCaptureImage,
-                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.OutGame",
-                                               "CompanyExcursionScreenView", "ShowManualCaptureImage"));
-        ADD_HOOK(ShowcasePhotoShootingScreenView_ShowManualCaptureImage,
-                 Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.OutGame",
-                                               "ShowcasePhotoShootingScreenView", "ShowManualCaptureImage"));
         ADD_HOOK(Photography360LiveContentView_Initialize,
                  Il2cppUtils::GetMethodPointer("Assembly-CSharp.dll", "Solis.Photography",
                                                "Photography360LiveContentView", "Initialize"));
