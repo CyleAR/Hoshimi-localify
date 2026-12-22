@@ -2414,6 +2414,26 @@ namespace {
                 return forceActor;
             }
         }
+        // ActorCostume has no character of its own: the create request derives character ids from the costume's
+        // owner. If nothing this character owns fits the scene (e.g. Miku at the hot spring), a borrowed costume
+        // would turn them into its owner, so enter with any owned outfit and let Prepare() pick a valid scene.
+        const auto selectedOwner = Text(Get(selectedOutfit, "get_Costume"), "get_CharacterId");
+        if (costumeSpecifier && selectedOwner != characterId &&
+            FindOwnedOutfitPair(owned, characterId, selectedCostumeId, selectedHairId, nullptr, costumeId, hairId)) {
+            auto actor = actorClass->New<void*>();
+            auto ctor = MethodOf(actor, ".ctor", 2);
+            if (!actor || !ctor) return nullptr;
+            reinterpret_cast<void (*)(void*, void*, void*, const Method*)>(ctor->methodPointer)(
+                actor, Find("get_CostumeMaster", costumeId), Find("get_HairMaster", hairId), ctor);
+            if (Text(actor, "get_CostumeId") == costumeId && Text(actor, "get_HairId") == hairId) {
+                if (Config::dbgMode) {
+                    Log::InfoFmt("PhotoEntry: character=%s selected=(%s,%s) -> owned outside scene rules=(%s,%s)",
+                                 characterId.c_str(), selectedCostumeId.c_str(), selectedHairId.c_str(),
+                                 costumeId.c_str(), hairId.c_str());
+                }
+                return actor;
+            }
+        }
         if (Config::dbgMode) {
             Log::InfoFmt("PhotoEntry: no owned/force candidate for character=%s selected=(%s,%s)",
                          characterId.c_str(), selectedCostumeId.c_str(), selectedHairId.c_str());
