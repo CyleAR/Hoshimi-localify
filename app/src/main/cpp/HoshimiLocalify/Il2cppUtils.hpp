@@ -340,7 +340,9 @@ namespace Il2cppUtils {
                 lst_set_Item_method = il2cpp_class_get_method_from_name(list_klass, "set_Item", 2);
                 lst_Add_method = il2cpp_class_get_method_from_name(list_klass, "Add", 1);
                 lst_Contains_method = il2cpp_class_get_method_from_name(list_klass, "Contains", 1);
+                lst_Insert_method = il2cpp_class_get_method_from_name(list_klass, "Insert", 2);
 
+                if (lst_Insert_method) lst_Insert = reinterpret_cast<lst_Insert_t>(lst_Insert_method->methodPointer);
                 if (lst_get_Count_method) lst_get_Count = reinterpret_cast<lst_get_Count_t>(lst_get_Count_method->methodPointer);
                 if (lst_get_Item_method) lst_get_Item = reinterpret_cast<lst_get_Item_t>(lst_get_Item_method->methodPointer);
                 if (lst_set_Item_method) lst_set_Item = reinterpret_cast<lst_set_Item_t>(lst_set_Item_method->methodPointer);
@@ -350,6 +352,10 @@ namespace Il2cppUtils {
 
             void Add(T value) {
                 if (lst_Add) lst_Add(lst, value, lst_Add_method);
+            }
+
+            void Insert(int index, T value) {
+                if (lst_Insert) lst_Insert(lst, index, value, lst_Insert_method);
             }
 
             bool Contains(T value) {
@@ -413,7 +419,10 @@ namespace Il2cppUtils {
             typedef void(*lst_set_Item_t)(void*, int, T, void* mtd);
             typedef int(*lst_get_Count_t)(void*, void* mtd);
             typedef bool(*lst_Contains_t)(void*, T, void* mtd);
+            typedef void(*lst_Insert_t)(void*, int, T, void* mtd);
 
+            MethodInfo* lst_Insert_method{};
+            lst_Insert_t lst_Insert{};
             MethodInfo* lst_get_Item_method{};
             MethodInfo* lst_Add_method{};
             MethodInfo* lst_get_Count_method{};

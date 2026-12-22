@@ -713,80 +713,60 @@ namespace HoshimiLocal::HookMain {
         return nameStr ? nameStr->ToString() : "<null name>";
     }
 
-    struct MaterialColor {
-        float r;
-        float g;
-        float b;
-        float a;
-    };
-
-    void CopyMaterialFloatProperty(void* srcMaterial, void* dstMaterial, const char* propName) {
-        static auto HasProperty = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll",
-                                                         "UnityEngine", "Material", "HasProperty",
-                                                         {"System.String"});
-        static auto GetFloat = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll",
-                                                      "UnityEngine", "Material", "GetFloat",
-                                                      {"System.String"});
-        static auto SetFloat = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll",
-                                                      "UnityEngine", "Material", "SetFloat",
-                                                      {"System.String", "System.Single"});
-        if (!srcMaterial || !dstMaterial || !HasProperty || !GetFloat || !SetFloat) return;
-        auto propStr = Il2cppString::New(propName);
-        if (!HasProperty->Invoke<bool>(srcMaterial, propStr) ||
-            !HasProperty->Invoke<bool>(dstMaterial, propStr)) {
-            return;
-        }
-        SetFloat->Invoke<void>(dstMaterial, propStr, GetFloat->Invoke<float>(srcMaterial, propStr));
+    void* GetFontAssetMaterial(void* fontAsset) {
+        static auto assetKlass = Il2cppUtils::GetClass("Unity.TextMeshPro.dll", "TMPro", "TMP_Asset");
+        static auto materialField = assetKlass ? assetKlass->Get<UnityResolve::Field>("material") : nullptr;
+        return fontAsset && materialField ? Il2cppUtils::ClassGetFieldValue<void*>(fontAsset, materialField) : nullptr;
     }
 
-    void CopyMaterialColorProperty(void* srcMaterial, void* dstMaterial, const char* propName) {
-        static auto HasProperty = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll",
-                                                         "UnityEngine", "Material", "HasProperty",
-                                                         {"System.String"});
-        static auto GetColor = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll",
-                                                      "UnityEngine", "Material", "GetColor",
-                                                      {"System.String"});
-        static auto SetColor = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll",
-                                                      "UnityEngine", "Material", "SetColor",
-                                                      {"System.String", "UnityEngine.Color"});
-        if (!srcMaterial || !dstMaterial || !HasProperty || !GetColor || !SetColor) return;
-        auto propStr = Il2cppString::New(propName);
-        if (!HasProperty->Invoke<bool>(srcMaterial, propStr) ||
-            !HasProperty->Invoke<bool>(dstMaterial, propStr)) {
+    // Outline and shadow sizes scale with padding / point size, and the bundle ships with a smaller ratio than the
+    // built-in Korean font (9/80 vs 5/34). Only valid while the atlas is still empty.
+    void MatchRuntimeFontPaddingToBuiltin(void* fontAsset) {
+        constexpr int padding = 12;  // 12/80
+        static auto fontKlass = Il2cppUtils::GetClass("Unity.TextMeshPro.dll", "TMPro", "TMP_FontAsset");
+        static auto paddingField = fontKlass ? fontKlass->Get<UnityResolve::Field>("m_AtlasPadding") : nullptr;
+        static auto glyphTableField = fontKlass ? fontKlass->Get<UnityResolve::Field>("m_GlyphTable") : nullptr;
+        static auto SetFloat = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Material",
+                                                      "SetFloat", {"System.String", "System.Single"});
+        auto material = GetFontAssetMaterial(fontAsset);
+        if (!paddingField || !glyphTableField || !SetFloat || !material) return;
+
+        auto glyphTable = Il2cppUtils::ClassGetFieldValue<void*>(fontAsset, glyphTableField);
+        if (!glyphTable || Il2cppUtils::Tools::CSListEditor<void*>(glyphTable).get_Count() != 0) {
+            Log::InfoFmt("[Font] Runtime Korean font already has glyphs; keeping its atlas padding");
             return;
         }
-        SetColor->Invoke<void>(dstMaterial, propStr, GetColor->Invoke<MaterialColor>(srcMaterial, propStr));
+        Il2cppUtils::ClassSetFieldValue(fontAsset, paddingField, padding);
+        SetFloat->Invoke<void>(material, Il2cppString::New("_GradientScale"), static_cast<float>(padding + 1));
     }
 
-    void CopyRuntimeFontMaterialStyle(void* srcMaterial, void* dstMaterial) {
-        if (!srcMaterial || !dstMaterial || srcMaterial == dstMaterial) return;
+    // Gives a text that uses the runtime font the style of sourceMaterial. TMP clones the game's material (shader,
+    // keywords and all) and swaps in the atlas of the runtime font, exactly as it does for fallback fonts.
+    void ApplyRuntimeFontMaterial(void* textComponent, void* sourceMaterial) {
+        static auto GetFallbackMaterial = Il2cppUtils::GetMethod(
+                "Unity.TextMeshPro.dll", "TMPro", "TMP_MaterialManager", "GetFallbackMaterial",
+                {"UnityEngine.Material", "UnityEngine.Material"});
+        static auto AddFallbackMaterialReference = Il2cppUtils::GetMethod(
+                "Unity.TextMeshPro.dll", "TMPro", "TMP_MaterialManager", "AddFallbackMaterialReference");
+        static auto set_fontSharedMaterial = Il2cppUtils::GetMethod(
+                "Unity.TextMeshPro.dll", "TMPro", "TMP_Text", "set_fontSharedMaterial");
+        static auto get_mainTexture = Il2cppUtils::GetMethod(
+                "UnityEngine.CoreModule.dll", "UnityEngine", "Material", "get_mainTexture");
+        if (!GetFallbackMaterial || !AddFallbackMaterialReference || !set_fontSharedMaterial || !get_mainTexture) return;
 
-        // Keep atlas-bound properties on the runtime font material:
-        // _MainTex, _TextureWidth, _TextureHeight, _GradientScale, _ScaleRatioA/B/C.
-        const char* floatProps[] = {
-                "_FaceDilate", "_OutlineWidth", "_OutlineSoftness",
-                "_WeightNormal", "_WeightBold",
-                "_Bevel", "_BevelOffset", "_BevelWidth", "_BevelClamp", "_BevelRoundness",
-                "_LightAngle", "_SpecularPower", "_Reflectivity", "_Diffuse", "_Ambient",
-                "_BumpOutline", "_BumpFace",
-                "_GlowOffset", "_GlowInner", "_GlowOuter", "_GlowPower",
-                "_UnderlayOffsetX", "_UnderlayOffsetY", "_UnderlayDilate", "_UnderlaySoftness",
-                "_VertexOffsetX", "_VertexOffsetY",
-                "_MaskSoftnessX", "_MaskSoftnessY",
-                "_StencilComp", "_Stencil", "_StencilOp", "_StencilWriteMask", "_StencilReadMask", "_ColorMask"
-        };
-        for (const auto prop : floatProps) {
-            CopyMaterialFloatProperty(srcMaterial, dstMaterial, prop);
-        }
+        auto fontMaterial = GetFontAssetMaterial(runtimeKoreanFontAsset);
+        if (!fontMaterial || !IsNativeObjectAlive(fontMaterial)) return;
+        if (!sourceMaterial || !IsNativeObjectAlive(sourceMaterial)) return;
+        if (get_mainTexture->Invoke<void*>(sourceMaterial) == get_mainTexture->Invoke<void*>(fontMaterial)) return;
 
-        const char* colorProps[] = {
-                "_FaceColor", "_OutlineColor", "_SpecularColor", "_ReflectFaceColor",
-                "_ReflectOutlineColor", "_GlowColor", "_UnderlayColor", "_ClipRect"
-        };
-        for (const auto prop : colorProps) {
-            CopyMaterialColorProperty(srcMaterial, dstMaterial, prop);
-        }
+        auto material = GetFallbackMaterial->Invoke<void*>(sourceMaterial, fontMaterial);
+        if (!material || !IsNativeObjectAlive(material)) return;
+        // TMP destroys a fallback material once its sub text objects release it; keep our own reference.
+        static std::unordered_set<void*> referencedMaterials{};
+        if (referencedMaterials.emplace(material).second) AddFallbackMaterialReference->Invoke<void>(material);
 
+        // Also recalculates the mesh padding, without which the outline is cut off at the glyph bounds.
+        set_fontSharedMaterial->Invoke<void>(textComponent, material);
     }
 
     void ActivateKoreanFont() {
@@ -916,6 +896,7 @@ namespace HoshimiLocal::HookMain {
                 if (!asset) continue;
                 runtimeKoreanFontAsset = asset;
                 MarkReplacementAssetPersistent(runtimeKoreanFontAsset);
+                MatchRuntimeFontPaddingToBuiltin(runtimeKoreanFontAsset);
                 runtimeKoreanFontNextLoadAttempt = {};
                 fallbackRegistered = false;
                 Log::InfoFmt("[Font] Runtime Korean TMP_FontAsset loaded from bundle: %s", name);
@@ -954,20 +935,40 @@ namespace HoshimiLocal::HookMain {
         if (!list || !fontAsset) return false;
         if (ListContains(list, fontAsset)) return true;
 
-        static auto List_Insert = Il2cppUtils::GetMethod("mscorlib.dll", "System.Collections.Generic", "List`1", "Insert");
-        static auto List_Add = Il2cppUtils::GetMethod("mscorlib.dll", "System.Collections.Generic", "List`1", "Add");
-        if (first && List_Insert) {
-            List_Insert->Invoke<void>(list, 0, fontAsset);
-        } else if (List_Add) {
-            List_Add->Invoke<void>(list, fontAsset);
-        } else if (List_Insert) {
-            List_Insert->Invoke<void>(list, 0, fontAsset);
-        } else {
-            Log::ErrorFmt("[Font] List.Insert/Add not found for %s", target);
+        // Methods must come from the list instance: the open generic List`1 has no code, so invoking it does nothing.
+        Il2cppUtils::Tools::CSListEditor<void*> editor(list);
+        if (first) editor.Insert(0, fontAsset);
+        else editor.Add(fontAsset);
+
+        if (!ListContains(list, fontAsset)) {
+            Log::ErrorFmt("[Font] Failed to add fallback font to %s", target);
             return false;
         }
-
         return true;
+    }
+
+    // Returns the fallback table of fontAsset, creating it when missing.
+    void* GetOrCreateFallbackTable(void* fontAsset) {
+        static auto get_fallbackFontAssetTable = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll", "TMPro",
+                                                                        "TMP_FontAsset", "get_fallbackFontAssetTable");
+        static auto set_fallbackFontAssetTable = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll", "TMPro",
+                                                                        "TMP_FontAsset", "set_fallbackFontAssetTable");
+        if (!fontAsset || !get_fallbackFontAssetTable || !set_fallbackFontAssetTable) return nullptr;
+        if (auto table = get_fallbackFontAssetTable->Invoke<void*>(fontAsset)) return table;
+
+        static auto fontKlass = Il2cppUtils::GetClass("Unity.TextMeshPro.dll", "TMPro", "TMP_FontAsset");
+        static auto tableField = fontKlass ? fontKlass->Get<UnityResolve::Field>("m_FallbackFontAssetTable") : nullptr;
+        static auto listKlass = tableField
+                ? UnityResolve::Invoke<void*>("il2cpp_class_from_type", tableField->type->address)
+                : nullptr;
+        static auto ctor = listKlass ? Il2cppUtils::il2cpp_class_get_method_from_name(listKlass, ".ctor", 0) : nullptr;
+        if (!ctor || !ctor->methodPointer) return nullptr;
+
+        auto table = UnityResolve::Invoke<void*>("il2cpp_object_new", listKlass);
+        if (!table) return nullptr;
+        reinterpret_cast<void (*)(void*, void*)>(ctor->methodPointer)(table, ctor);
+        set_fallbackFontAssetTable->Invoke<void>(fontAsset, table);
+        return table;
     }
 
     bool InsertKoreanFontFirst(void* list, const char* target) {
@@ -993,13 +994,6 @@ namespace HoshimiLocal::HookMain {
             return;
         }
         if (InsertKoreanFontFirst(fallbackList, "TMP_Settings.fallbackFontAssets")) {
-            fallbackRegistered = true;
-            return;
-        }
-        static auto List_Add = Il2cppUtils::GetMethod("mscorlib.dll", "System.Collections.Generic",
-                                                      "List`1", "Add");
-        if (List_Add) {
-            List_Add->Invoke<void>(fallbackList, koFont);
             fallbackRegistered = true;
             Log::InfoFmt("[Font] Korean font registered in TMP_Settings.fallbackFontAssets!");
         }
@@ -1173,22 +1167,7 @@ namespace HoshimiLocal::HookMain {
         auto koFont = GetKoreanFontAsset();
         if (!koFont || fontAsset == koFont) return;
 
-        static auto get_fallbackFontAssetTable = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll", "TMPro",
-                                                                        "TMP_FontAsset", "get_fallbackFontAssetTable");
-        static auto set_fallbackFontAssetTable = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll", "TMPro",
-                                                                        "TMP_FontAsset", "set_fallbackFontAssetTable");
-        if (!get_fallbackFontAssetTable || !set_fallbackFontAssetTable) return;
-
-        auto fallbackTable = get_fallbackFontAssetTable->Invoke<void*>(fontAsset);
-        if (!fallbackTable) {
-            static auto List_klass = Il2cppUtils::GetClass("mscorlib.dll", "System.Collections.Generic", "List`1");
-            static auto List_ctor = Il2cppUtils::GetMethod("mscorlib.dll", "System.Collections.Generic", "List`1", ".ctor");
-            if (!List_klass || !List_ctor) return;
-            fallbackTable = List_klass->New<void*>();
-            List_ctor->Invoke<void>(fallbackTable);
-            set_fallbackFontAssetTable->Invoke<void>(fontAsset, fallbackTable);
-        }
-
+        auto fallbackTable = GetOrCreateFallbackTable(fontAsset);
         if (InsertKoreanFontFirst(fallbackTable, source)) {
             updatedFontPtrs.emplace(fontAsset);
         }
@@ -1210,22 +1189,7 @@ namespace HoshimiLocal::HookMain {
         if (runtimeFallbackOriginalFontPtrs.contains(originalFontAsset)) return;
         if (runtimeFallbackOriginalFontPtrs.size() > 512) runtimeFallbackOriginalFontPtrs.clear();
 
-        static auto get_fallbackFontAssetTable = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll", "TMPro",
-                                                                        "TMP_FontAsset", "get_fallbackFontAssetTable");
-        static auto set_fallbackFontAssetTable = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll", "TMPro",
-                                                                        "TMP_FontAsset", "set_fallbackFontAssetTable");
-        if (!get_fallbackFontAssetTable || !set_fallbackFontAssetTable) return;
-
-        auto fallbackTable = get_fallbackFontAssetTable->Invoke<void*>(koFont);
-        if (!fallbackTable) {
-            static auto List_klass = Il2cppUtils::GetClass("mscorlib.dll", "System.Collections.Generic", "List`1");
-            static auto List_ctor = Il2cppUtils::GetMethod("mscorlib.dll", "System.Collections.Generic", "List`1", ".ctor");
-            if (!List_klass || !List_ctor) return;
-            fallbackTable = List_klass->New<void*>();
-            List_ctor->Invoke<void>(fallbackTable);
-            set_fallbackFontAssetTable->Invoke<void>(koFont, fallbackTable);
-        }
-
+        auto fallbackTable = GetOrCreateFallbackTable(koFont);
         if (InsertFontAssetFallback(fallbackTable, originalFontAsset, source, false)) {
             runtimeFallbackOriginalFontPtrs.emplace(originalFontAsset);
         }
@@ -1249,8 +1213,6 @@ namespace HoshimiLocal::HookMain {
                                                               "TMPro", "TMP_Text", "SetVerticesDirty");
         static auto SetMaterialDirty = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
                                                               "TMPro", "TMP_Text", "SetMaterialDirty");
-        static auto get_fontMaterial = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
-                                                              "TMPro", "TMP_Text", "get_fontMaterial");
         static auto get_fontSharedMaterial = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
                                                                     "TMPro", "TMP_Text", "get_fontSharedMaterial");
 
@@ -1268,6 +1230,10 @@ namespace HoshimiLocal::HookMain {
         }
         if (fontAsset == koFont) {
             if (Config::useRuntimeKoreanFont) {
+                // The game may have assigned a material of the original font again.
+                if (get_fontSharedMaterial) {
+                    ApplyRuntimeFontMaterial(TMP_Textself, get_fontSharedMaterial->Invoke<void*>(TMP_Textself));
+                }
                 if (SetAllDirty) {
                     SetAllDirty->Invoke<void>(TMP_Textself);
                 } else {
@@ -1281,24 +1247,11 @@ namespace HoshimiLocal::HookMain {
         if (Config::useRuntimeKoreanFont && set_font) {
             AddOriginalFontFallbackToRuntimeFont(fontAsset, "RuntimeKoreanFont.fallbackFontAssetTable");
 
-            void* originalMaterial = nullptr;
-            if (get_fontMaterial) {
-                originalMaterial = get_fontMaterial->Invoke<void*>(TMP_Textself);
-            }
-            if (!originalMaterial && get_fontSharedMaterial) {
-                originalMaterial = get_fontSharedMaterial->Invoke<void*>(TMP_Textself);
-            }
-
+            auto originalMaterial = get_fontSharedMaterial
+                    ? get_fontSharedMaterial->Invoke<void*>(TMP_Textself)
+                    : nullptr;
             set_font->Invoke<void>(TMP_Textself, koFont);
-
-            void* runtimeMaterial = nullptr;
-            if (get_fontMaterial) {
-                runtimeMaterial = get_fontMaterial->Invoke<void*>(TMP_Textself);
-            }
-            if (!runtimeMaterial && get_fontSharedMaterial) {
-                runtimeMaterial = get_fontSharedMaterial->Invoke<void*>(TMP_Textself);
-            }
-            CopyRuntimeFontMaterialStyle(originalMaterial, runtimeMaterial);
+            ApplyRuntimeFontMaterial(TMP_Textself, originalMaterial);
 
             if (SetAllDirty) {
                 SetAllDirty->Invoke<void>(TMP_Textself);
@@ -1701,6 +1654,8 @@ namespace HoshimiLocal::HookMain {
             }
         }
         TMP_Text_SetCharArray_Orig(self, charArray, start, count, mtd);
+        // Text formatted from an already translated string (e.g. "{0} {1}장당 1회") arrives here unchanged.
+        UpdateFont(self);
     }
 
     DEFINE_HOOK(void, TextField_set_value, (void* self, Il2cppString* value)) {
