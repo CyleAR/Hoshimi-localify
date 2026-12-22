@@ -1975,6 +1975,39 @@ namespace HoshimiLocal::HookMain {
         if (set_sizeDelta) set_sizeDelta->Invoke<void>(transform, sizeDelta);
     }
 
+    // Qua.UI.FitToChild lays out its first child. On a text that is meant to be nothing, but the glyphs of a fallback
+    // font (all Korean glyphs in the built-in font mode) are drawn by child objects of the text, and the first of them
+    // got moved to the center, away from the other glyphs ("홍 보", "무 료"). Puts it back over the text.
+    DEFINE_HOOK(void, FitToChild_SetLayout, (void* self, int axis, void* mtd)) {
+        FitToChild_SetLayout_Orig(self, axis, mtd);
+
+        static auto subMeshKlass = Il2cppUtils::GetClass("Unity.TextMeshPro.dll", "TMPro", "TMP_SubMeshUI");
+        static auto childField = [] {
+            auto klass = Il2cppUtils::GetClass("quaunity-ui.Runtime.dll", "Qua.UI", "FitToChild");
+            return klass ? klass->Get<UnityResolve::Field>("_child") : nullptr;
+        }();
+        static auto get_transform = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Component", "get_transform");
+        static auto GetComponent = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Component", "GetComponent", {"System.Type"});
+        static auto get_childCount = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Transform", "get_childCount");
+        static auto GetChild = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Transform", "GetChild", {"System.Int32"});
+        static auto get_pivot = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "RectTransform", "get_pivot");
+        if (!subMeshKlass || !childField || !get_transform || !GetComponent || !get_childCount || !GetChild || !get_pivot) return;
+
+        const auto restore = [](void* child) {
+            if (!child || !IsNativeObjectAlive(child)) return;
+            auto subMesh = GetComponent->Invoke<void*>(child, subMeshKlass->GetType());
+            if (!subMesh || !IsNativeObjectAlive(subMesh)) return;
+            SetRectTransform(child, {0.0f, 0.0f}, {1.0f, 1.0f},
+                             get_pivot->Invoke<UnityResolve::UnityType::Vector2>(child), {0.0f, 0.0f}, {0.0f, 0.0f});
+        };
+        auto assignedChild = Il2cppUtils::ClassGetFieldValue<void*>(self, childField);
+        restore(assignedChild);
+        auto transform = get_transform->Invoke<void*>(self);
+        if (!transform || get_childCount->Invoke<int>(transform) <= 0) return;
+        auto firstChild = GetChild->Invoke<void*>(transform, 0);
+        if (firstChild != assignedChild) restore(firstChild);
+    }
+
     bool EnsurePhoneSubtitleOverlay() {
         if (subtitleCanvasObject && IsUnityObjectAlive(subtitleCanvasObject) &&
             subtitleTextComponent && IsUnityObjectAlive(subtitleTextComponent)) {
@@ -6278,6 +6311,9 @@ namespace HoshimiLocal::HookMain {
 
         ADD_HOOK(TextMeshProUGUI_Awake, Il2cppUtils::GetMethodPointer("Unity.TextMeshPro.dll", "TMPro",
                                                                       "TextMeshProUGUI", "Awake"));
+
+        ADD_HOOK(FitToChild_SetLayout, Il2cppUtils::GetMethodPointer("quaunity-ui.Runtime.dll", "Qua.UI",
+                                                                     "FitToChild", "SetLayout"));
 
         // TMP_FontAsset.Awake 훅: SourceSansPro-Regular (UABEA 교체본) 로드 시점 캡처
         ADD_HOOK(TMP_FontAsset_Awake, Il2cppUtils::GetMethodPointer("Unity.TextMeshPro.dll", "TMPro",
