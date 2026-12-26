@@ -44,6 +44,7 @@ import io.github.cylear.hoshimi.localify.getProgramConfigState
 import io.github.cylear.hoshimi.localify.getProgramLocalAPIResourceVersionState
 import io.github.cylear.hoshimi.localify.models.IdolyprideConfig
 import io.github.cylear.hoshimi.localify.ui.components.IPGroupConfirm
+import io.github.cylear.hoshimi.localify.ui.pages.subPages.HairPackDialogs
 import io.github.cylear.hoshimi.localify.ui.theme.HoshimiLocalifyTheme
 
 
@@ -119,6 +120,10 @@ fun MainUI(modifier: Modifier = Modifier, context: MainActivity? = null,
                     }
                 }
             }
+        }
+
+        if (context != null && config.dbgMode) {
+            HairPackDialogs(context, screenH)
         }
     }
 }

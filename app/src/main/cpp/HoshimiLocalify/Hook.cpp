@@ -16,6 +16,7 @@
 #include "LiveSeek.hpp"
 #include <unordered_set>
 #include <unordered_map>
+#include <optional>
 #include <vector>
 #include <algorithm>
 #include <array>
@@ -598,6 +599,8 @@ namespace HoshimiLocal::HookMain {
 
     void UpdatePhoneSubtitleOverlay();
     void ProcessPendingCropCaptures(void* camera);
+    bool SetObjectName(void* obj, const std::string& name);
+    std::string GetObjectName(void* obj);
 
     DEFINE_HOOK(void, EndCameraRendering, (void* ctx, void* camera, void* method)) {
         EndCameraRendering_Orig(ctx, camera, method);
@@ -620,25 +623,144 @@ namespace HoshimiLocal::HookMain {
         return Unity_set_targetFrameRate_Orig(configFps == 0 ? value: configFps);
     }
 
-    std::unordered_map<void*, std::string> loadHistory{};
+    // Asset names inside replacement model and costume chibi bundles: requested name -> container path in the bundle.
+    // Holds only names that differ and whose latest load used a replacement bundle.
+    namespace ModelReplaceNames {
+        std::mutex mutex{};
+        std::unordered_map<std::string, std::string> realNames{};
+        // Assets whose body rename failed: the replacement cannot be used, so the original is
+        // loaded for them for the rest of the process.
+        std::unordered_set<std::string> failedRenames{};
+
+        void Set(const std::string& requestedName, const std::string& realName) {
+            std::lock_guard lock(mutex);
+            if (requestedName == realName) realNames.erase(requestedName);
+            else realNames.insert_or_assign(requestedName, realName);
+        }
+
+        void Remove(const std::string& requestedName) {
+            std::lock_guard lock(mutex);
+            realNames.erase(requestedName);
+        }
+
+        void AddFailedRename(const std::string& requestedName) {
+            std::lock_guard lock(mutex);
+            failedRenames.insert(requestedName);
+        }
+
+        bool IsRenameFailed(const std::string& requestedName) {
+            std::lock_guard lock(mutex);
+            return failedRenames.count(requestedName) > 0;
+        }
+
+        // Returns an empty string when the name is not replaced.
+        std::string Find(const std::string& requestedName) {
+            std::lock_guard lock(mutex);
+            const auto iter = realNames.find(requestedName);
+            return iter != realNames.end() ? iter->second : std::string();
+        }
+    }
+
+    struct LoadHistoryEntry {
+        std::string name;        // the name the game asked for
+        std::string realName;    // the name given to Unity instead; empty when not replaced
+        bool nullLogged = false; // the null-result error for this request was logged
+    };
+    std::unordered_map<void*, LoadHistoryEntry> loadHistory{};
+    std::mutex loadHistoryMutex{};
+
+    // The asset's own name without folders and extension: Unity reports container paths
+    // ("assets/mdl_chr_x_body.prefab"), but the game compares plain names.
+    std::string GetAssetStem(const std::string& path) {
+        auto stem = path.substr(path.find_last_of('/') + 1);
+        stem = stem.substr(0, stem.find_last_of('.'));
+        return stem;
+    }
 
     DEFINE_HOOK(void*, AssetBundle_LoadAssetAsync, (void* self, Il2cppString* name, void* type)) {
-        if (Config::debugImageResourceLog && name) {
-            Log::DebugFmt("ResourceDebug[AssetBundle.LoadAssetAsync]: asset=%s", name->ToString().c_str());
+        if (!name) return AssetBundle_LoadAssetAsync_Orig(self, name, type);
+
+        const auto nameStr = name->ToString();
+        if (Config::debugImageResourceLog) {
+            Log::DebugFmt("ResourceDebug[AssetBundle.LoadAssetAsync]: asset=%s", nameStr.c_str());
         }
-        auto ret = AssetBundle_LoadAssetAsync_Orig(self, name, type);
-        if (ret && name) loadHistory.emplace(ret, name->ToString());
+
+        auto realName = ModelReplaceNames::Find(nameStr);
+        Il2cppString* loadName = name;
+        uint32_t loadNameHandle = 0;
+        if (!realName.empty()) {
+            if (const auto newName = Il2cppString::New(realName)) {
+                loadName = newName;
+                // Root the new string until Unity has read it.
+                loadNameHandle = UnityResolve::Invoke<uint32_t>("il2cpp_gchandle_new", static_cast<void*>(newName), true);
+                Log::InfoFmt("[ModelReplace] asset %s requested, loading %s", nameStr.c_str(), realName.c_str());
+            } else {
+                Log::ErrorFmt("[ModelReplace] asset %s: failed to allocate the name %s", nameStr.c_str(), realName.c_str());
+                realName.clear();
+            }
+        }
+
+        auto ret = AssetBundle_LoadAssetAsync_Orig(self, loadName, type);
+        if (loadNameHandle) UnityResolve::Invoke<void>("il2cpp_gchandle_free", loadNameHandle);
+        if (!ret && !realName.empty()) {
+            Log::ErrorFmt("[ModelReplace] asset %s: LoadAssetAsync returned null for %s", nameStr.c_str(), realName.c_str());
+        }
+        // Overwrite: a finished request's address can be reused by a new one.
+        if (ret) {
+            const bool track = !realName.empty() || Config::debugImageResourceLog;
+            std::lock_guard lock(loadHistoryMutex);
+            if (track) loadHistory.insert_or_assign(ret, LoadHistoryEntry{nameStr, realName});
+            else loadHistory.erase(ret);
+        }
         return ret;
     }
 
     DEFINE_HOOK(void*, AssetBundleRequest_GetResult, (void* self)) {
         auto result = AssetBundleRequest_GetResult_Orig(self);
-        if (const auto iter = loadHistory.find(self); iter != loadHistory.end()) {
-            const auto name = iter->second;
-            loadHistory.erase(iter);
-
+        std::string name, realName;
+        bool hasEntry = false, logNull = false;
+        {
+            std::lock_guard lock(loadHistoryMutex);
+            if (const auto iter = loadHistory.find(self); iter != loadHistory.end()) {
+                auto& entry = iter->second;
+                if (result) {
+                    // The request produced a result: it is complete, copy and drop its entry now.
+                    name = entry.name;
+                    realName = entry.realName;
+                    hasEntry = true;
+                    loadHistory.erase(iter);
+                } else if (!entry.nullLogged && !entry.realName.empty()) {
+                    // The result is null while the request has not completed yet: log once per
+                    // request and keep the entry so a later completed result is still handled.
+                    entry.nullLogged = true;
+                    name = entry.name;
+                    realName = entry.realName;
+                    logNull = true;
+                }
+            }
+        }
+        if (logNull) {
+            Log::ErrorFmt("[ModelReplace] asset %s: loading %s returned null", name.c_str(), realName.c_str());
+        }
+        if (hasEntry) {
+            // The game reads the character code from the body's object name, and story photos
+            // are uploaded with that character. Give a body built for another outfit the
+            // requested name, but only when its own plain name differs from the requested one.
+            if (!realName.empty() && name.ends_with("_body")) {
+                const auto realStem = GetAssetStem(realName);
+                if (realStem != name && GetObjectName(result) == realStem) {
+                    // The managed rename call runs without the lock held.
+                    if (!SetObjectName(result, name)) {
+                        // The replacement cannot be renamed, so it can no longer be used: keep
+                        // the original for this body for the rest of the process.
+                        Log::ErrorFmt("[ModelReplace] asset %s: failed to rename %s", name.c_str(), realName.c_str());
+                        ModelReplaceNames::AddFailedRename(name);
+                    }
+                }
+            }
             if (Config::debugImageResourceLog) {
-                const auto assetClass = Il2cppUtils::get_class_from_instance(result);
+                // The result is null when the bundle has no asset with the requested name.
+                const auto assetClass = result ? Il2cppUtils::get_class_from_instance(result) : nullptr;
                 const char* typeName = assetClass ? static_cast<Il2cppUtils::Il2CppClassHead*>(assetClass)->name : "<null>";
                 Log::DebugFmt("ResourceDebug[AssetBundleRequest.GetResult]: asset=%s type=%s",
                               name.c_str(), typeName);
@@ -1725,6 +1847,27 @@ namespace HoshimiLocal::HookMain {
         return nullptr;
     }
 
+    // Returns nullptr when Object.set_name cannot be used.
+    UnityResolve::Method* GetObjectSetNameMethod() {
+        static auto set_name = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Object", "set_name",
+                                                      {"System.String"});
+        return set_name && set_name->address ? set_name : nullptr;
+    }
+
+    bool SetObjectName(void* obj, const std::string& name) {
+        const auto set_name = GetObjectSetNameMethod();
+        if (!set_name || !IsUnityObjectAlive(obj)) return false;
+        const auto nameStr = Il2cppString::New(name);
+        if (!nameStr) return false;
+        // Root the new string until the managed call has read it.
+        const auto nameHandle = UnityResolve::Invoke<uint32_t>("il2cpp_gchandle_new", static_cast<void*>(nameStr), true);
+        void* args[] = {nameStr};
+        void* exception = nullptr;
+        UnityResolve::Invoke<void*>("il2cpp_runtime_invoke", set_name->address, obj, args, &exception);
+        if (nameHandle) UnityResolve::Invoke<void>("il2cpp_gchandle_free", nameHandle);
+        return !exception;
+    }
+
     std::string GetObjectName(void* obj) {
         if (!obj) return "";
         static auto is_native_object_alive = Il2cppUtils::GetMethod(
@@ -2253,8 +2396,94 @@ namespace HoshimiLocal::HookMain {
         return Local::GetResourceBytes(name + ".png", bytes) || Local::GetResourceBytes(name, bytes);
     }
 
+    // Hair and outfit icons from packs (models/icons/<name>.png). They do not depend on
+    // Config::replaceImages and win over local-files images. They have their own caches and misses
+    // are never remembered, because the files are copied while the game is starting.
+    // Each entry holds a strong il2cpp GC handle (il2cpp_gchandle_new with pinned=true) to keep the
+    // managed wrapper alive.  Use 0 to mean "no handle".
+    std::unordered_map<std::string, uint32_t> pack_icon_sprite_cache;
+    std::unordered_map<std::string, uint32_t> pack_icon_texture_cache;
+
+    // Returns the cached sprite for a pack icon name, or nullptr if not cached or dead.
+    // Frees the handle and removes the entry if the object is dead.
+    void* GetAliveCachedPackIconSprite(const std::string& name) {
+        auto it = pack_icon_sprite_cache.find(name);
+        if (it == pack_icon_sprite_cache.end()) return nullptr;
+        void* obj = UnityResolve::Invoke<void*, uint32_t>("il2cpp_gchandle_get_target", it->second);
+        if (obj && IsUnityObjectAlive(obj)) return obj;
+        // Dead entry: free handle and remove.
+        if (it->second) UnityResolve::Invoke<void, uint32_t>("il2cpp_gchandle_free", it->second);
+        pack_icon_sprite_cache.erase(it);
+        return nullptr;
+    }
+
+    // Returns the cached texture for a pack icon name, or nullptr if not cached or dead.
+    // Frees the handle and removes the entry if the object is dead.
+    void* GetAliveCachedPackIconTexture(const std::string& name) {
+        auto it = pack_icon_texture_cache.find(name);
+        if (it == pack_icon_texture_cache.end()) return nullptr;
+        void* obj = UnityResolve::Invoke<void*, uint32_t>("il2cpp_gchandle_get_target", it->second);
+        if (obj && IsUnityObjectAlive(obj)) return obj;
+        // Dead entry: free handle and remove.
+        if (it->second) UnityResolve::Invoke<void, uint32_t>("il2cpp_gchandle_free", it->second);
+        pack_icon_texture_cache.erase(it);
+        return nullptr;
+    }
+
+    bool HasPackIcons() {
+        static const auto iconsPath = Local::GetBasePath() / "models" / "icons";
+        std::error_code error;
+        return std::filesystem::is_directory(iconsPath, error);
+    }
+
+    bool LoadPackIconBytes(const std::string& name, std::vector<uint8_t>* bytes) {
+        std::ifstream file(Local::GetBasePath() / "models" / "icons" / (name + ".png"), std::ios::binary);
+        if (!file.is_open()) return false;
+        bytes->assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        return !file.bad() && !bytes->empty();
+    }
+
+    bool IsPackIconName(const std::string& name) {
+        return (name.starts_with("img_hair_thumb_") || name.starts_with("img_cos_thumb_")) &&
+               name.find('/') == std::string::npos;
+    }
+
+    void* GetPackIconSprite(const std::string& name, void* originalSprite) {
+        if (!IsPackIconName(name)) return nullptr;
+        if (auto cachedSprite = GetAliveCachedPackIconSprite(name)) return cachedSprite;
+
+        std::vector<uint8_t> bytes;
+        if (!LoadPackIconBytes(name, &bytes)) return nullptr;
+        auto newSprite = CreateSpriteFromBytes(bytes, originalSprite);
+        if (newSprite) {
+            auto handle = UnityResolve::Invoke<uint32_t>("il2cpp_gchandle_new", newSprite, true);
+            if (handle) {
+                pack_icon_sprite_cache[name] = handle;
+            }
+        }
+        return newSprite;
+    }
+
+    void* GetPackIconTexture(const std::string& name) {
+        if (!IsPackIconName(name)) return nullptr;
+        if (auto cachedTexture = GetAliveCachedPackIconTexture(name)) return cachedTexture;
+
+        std::vector<uint8_t> bytes;
+        if (!LoadPackIconBytes(name, &bytes)) return nullptr;
+        auto newTexture = CreateTextureFromBytes(bytes);
+        if (newTexture) {
+            auto handle = UnityResolve::Invoke<uint32_t>("il2cpp_gchandle_new", newTexture, true);
+            if (handle) {
+                pack_icon_texture_cache[name] = handle;
+            }
+        }
+        return newTexture;
+    }
+
     void* GetOrCreateReplacementSprite(const std::string& name, void* originalSprite, bool rememberMiss) {
         if (name.empty()) return nullptr;
+        if (auto iconSprite = GetPackIconSprite(name, originalSprite)) return iconSprite;
+        if (!Config::replaceImages) return nullptr;
         if (rememberMiss && sprite_negative_cache.contains(name)) return nullptr;
         if (auto cachedSprite = GetAliveCachedAsset(sprite_cache, name)) return cachedSprite;
 
@@ -2271,6 +2500,8 @@ namespace HoshimiLocal::HookMain {
 
     void* GetOrCreateReplacementTexture(const std::string& name, bool rememberMiss) {
         if (name.empty()) return nullptr;
+        if (auto iconTexture = GetPackIconTexture(name)) return iconTexture;
+        if (!Config::replaceImages) return nullptr;
         if (rememberMiss && sprite_negative_cache.contains(name)) return nullptr;
         if (auto cachedTexture = GetAliveCachedAsset(texture_cache, name)) return cachedTexture;
 
@@ -2287,7 +2518,7 @@ namespace HoshimiLocal::HookMain {
 
     DEFINE_HOOK(void, Graphic_OnEnable, (void* self)) {
         Graphic_OnEnable_Orig(self);
-        if (!Config::replaceImages) return;
+        if (!Config::replaceImages && !HasPackIcons()) return;
 
         auto klass = Il2cppUtils::get_class_from_instance(self);
         if (!klass) return;
@@ -2326,7 +2557,7 @@ namespace HoshimiLocal::HookMain {
 
     DEFINE_HOOK(void, Image_set_sprite, (void* self, void* value, void* method)) {
         if (applying_image_replacement) return Image_set_sprite_Orig(self, value, method);
-        if (!Config::replaceImages) return Image_set_sprite_Orig(self, value, method);
+        if (!Config::replaceImages && !HasPackIcons()) return Image_set_sprite_Orig(self, value, method);
         if (value) {
             std::string name = GetObjectName(value);
             if (!name.empty()) {
@@ -2345,7 +2576,7 @@ namespace HoshimiLocal::HookMain {
 
     DEFINE_HOOK(void, Image_set_overrideSprite, (void* self, void* value, void* method)) {
         if (applying_image_replacement) return Image_set_overrideSprite_Orig(self, value, method);
-        if (!Config::replaceImages) return Image_set_overrideSprite_Orig(self, value, method);
+        if (!Config::replaceImages && !HasPackIcons()) return Image_set_overrideSprite_Orig(self, value, method);
         if (value) {
             std::string name = GetObjectName(value);
             if (!name.empty()) {
@@ -2364,7 +2595,7 @@ namespace HoshimiLocal::HookMain {
 
     DEFINE_HOOK(void, RawImage_set_texture, (void* self, void* value, void* method)) {
         if (applying_image_replacement) return RawImage_set_texture_Orig(self, value, method);
-        if (!Config::replaceImages) return RawImage_set_texture_Orig(self, value, method);
+        if (!Config::replaceImages && !HasPackIcons()) return RawImage_set_texture_Orig(self, value, method);
         if (value) {
             std::string name = GetObjectName(value);
             if (!name.empty()) {
@@ -2413,6 +2644,419 @@ namespace HoshimiLocal::HookMain {
         }
 
         return OctoResourceLoader_LoadFromCacheOrDownload_Orig(self, resourceName, onComplete, onProgress, method);
+    }
+
+    // Returns the part of a character model that packs can replace ("hair" or "body"), or an empty
+    // string when the asset name (mdl_chr_<asset>_<part>) is something else.
+    std::string_view GetReplaceableModelPart(std::string_view assetName) {
+        constexpr std::string_view prefix = "mdl_chr_";
+        if (!assetName.starts_with(prefix)) return {};
+        for (const std::string_view suffix : {std::string_view("_hair"), std::string_view("_body")}) {
+            if (assetName.size() > prefix.size() + suffix.size() && assetName.ends_with(suffix)) {
+                return suffix.substr(1);
+            }
+        }
+        return {};
+    }
+
+    using GetAllAssetNames_t = UnityResolve::UnityType::Array<Il2cppString*>* (*)(void*);
+    GetAllAssetNames_t GetAllAssetNamesIcall() {
+        static auto icall = reinterpret_cast<GetAllAssetNames_t>(
+                Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundle::GetAllAssetNames()"));
+        return icall;
+    }
+
+    using UnloadBundle_t = void (*)(void*, bool);
+    UnloadBundle_t UnloadBundleIcall() {
+        static auto icall = reinterpret_cast<UnloadBundle_t>(
+                Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundle::Unload(System.Boolean)"));
+        return icall;
+    }
+
+    // Reads the container path of the single asset in a replacement bundle from the
+    // GetAllAssetNames result. Returns false and sets failure when there is not exactly one.
+    bool ReadSingleAssetName(UnityResolve::UnityType::Array<Il2cppString*>* assetNames,
+                             std::string* assetPath, std::string* failure) {
+        if (!assetNames) {
+            *failure = "GetAllAssetNames returned null";
+            return false;
+        }
+        if (assetNames->max_length != 1) {
+            *failure = "expected exactly one asset, found " + std::to_string(assetNames->max_length);
+            return false;
+        }
+        const auto managedPath = assetNames->At(0);
+        *assetPath = managedPath ? managedPath->ToString() : std::string();
+        return true;
+    }
+
+    // Reads the container path of the single model in a replacement bundle. The model must be the
+    // same part as the requested one.
+    // Returns false and sets failure when the bundle must not be used.
+    bool ReadModelAssetName(UnityResolve::UnityType::Array<Il2cppString*>* assetNames, std::string_view part,
+                            std::string* assetPath, std::string* failure) {
+        if (!ReadSingleAssetName(assetNames, assetPath, failure)) return false;
+
+        // Check the file name only: the path may include folders and an extension.
+        auto stem = assetPath->substr(assetPath->find_last_of('/') + 1);
+        stem = stem.substr(0, stem.find_last_of('.'));
+        if (GetReplaceableModelPart(stem) != part) {
+            *failure = "asset is not a " + std::string(part) + " model: " + *assetPath;
+            return false;
+        }
+        return true;
+    }
+
+    // Reads models/<bundlePath> into a managed byte array and loads it as an AssetBundle in
+    // memory. On success *bundle holds the loaded bundle and *fileSize its length; on failure
+    // *bundle is null and *failure explains why. Shared by the chibi and the model paths.
+    void LoadReplacementBundleFile(const std::filesystem::path& bundlePath, void** bundle,
+                                   size_t* fileSize, std::string* failure) {
+        static auto byteKlass = Il2cppUtils::GetClass("mscorlib.dll", "System", "Byte");
+        if (!byteKlass) {
+            *failure = "System.Byte class not found";
+            return;
+        }
+        using LoadFromMemoryInternal_t = void* (*)(void*, uint32_t);
+        static auto LoadFromMemory_Internal = reinterpret_cast<LoadFromMemoryInternal_t>(
+                Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundle::LoadFromMemory_Internal(System.Byte[],System.UInt32)"));
+        if (!LoadFromMemory_Internal) {
+            *failure = "AssetBundle.LoadFromMemory_Internal icall not found";
+            return;
+        }
+
+        void* il2cppBytes = nullptr;
+        try {
+            std::ifstream file(bundlePath, std::ios::binary);
+            if (!file.is_open()) {
+                *failure = "cannot open bundle at " + bundlePath.string();
+            } else {
+                file.seekg(0, std::ios::end);
+                const auto tmpFileSize = file.tellg();
+                if (tmpFileSize <= 0) {
+                    *failure = "bundle is empty or unreadable at " + bundlePath.string();
+                } else {
+                    *fileSize = static_cast<size_t>(tmpFileSize);
+                    file.seekg(0, std::ios::beg);
+
+                    std::vector<uint8_t> bytes(*fileSize);
+                    file.read(reinterpret_cast<char*>(bytes.data()), *fileSize);
+                    if (!file.good()) {
+                        *failure = "failed to read bundle at " + bundlePath.string();
+                    } else {
+                        auto il2cppBytesArray = UnityResolve::UnityType::Array<uint8_t>::New(byteKlass, bytes.size());
+                        if (!il2cppBytesArray) {
+                            *failure = "failed to allocate managed byte array";
+                        } else {
+                            std::memcpy(reinterpret_cast<void*>(il2cppBytesArray->GetData()), bytes.data(), bytes.size());
+                            il2cppBytes = il2cppBytesArray;
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            *failure = std::string("exception: ") + e.what();
+        } catch (...) {
+            *failure = "unknown exception";
+        }
+
+        if (!il2cppBytes) {
+            return;
+        }
+
+        *bundle = LoadFromMemory_Internal(il2cppBytes, 0);
+        if (!*bundle) {
+            *failure = "LoadFromMemory_Internal returned null";
+        }
+    }
+
+    // One of the three bundles of a 2D chibi hair or chibi costume.
+    struct ChibiBundleName {
+        std::string chibi;      // spi_sd_chr_hair_<asset> or spi_sd_chr_cos_<asset>, shared by all three
+        std::string_view part;  // "" (texture), ".atlas" or ".skl"
+        bool isCostume;
+    };
+    constexpr std::string_view chibiParts[] = {"", ".atlas", ".skl"};
+
+    // Splits the exact name of a chibi bundle: spi_sd_chr_hair_<asset> or spi_sd_chr_cos_<asset>,
+    // with optional .atlas and .skl suffixes. <asset> consists of lower-case letters, digits and
+    // hyphens. Returns nullopt when the name is not a chibi bundle.
+    std::optional<ChibiBundleName> GetChibiBundleName(std::string_view name) {
+        constexpr std::string_view hairPrefix = "spi_sd_chr_hair_";
+        constexpr std::string_view costumePrefix = "spi_sd_chr_cos_";
+        const bool isCostume = name.starts_with(costumePrefix);
+        if (!isCostume && !name.starts_with(hairPrefix)) return std::nullopt;
+        const auto part = name.ends_with(chibiParts[1]) ? chibiParts[1]
+                : name.ends_with(chibiParts[2]) ? chibiParts[2] : chibiParts[0];
+        const auto chibi = name.substr(0, name.size() - part.size());
+        const auto prefixSize = isCostume ? costumePrefix.size() : hairPrefix.size();
+        if (chibi.size() <= prefixSize) return std::nullopt;
+        for (const char c : chibi.substr(prefixSize)) {
+            if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-') return std::nullopt;
+        }
+        return ChibiBundleName{std::string(chibi), part, isCostume};
+    }
+
+    // Reads the container path of the single asset in a costume chibi bundle. The asset must be the
+    // same part of a costume chibi as the requested one.
+    // Returns false and sets failure when the bundle must not be used.
+    bool ReadChibiAssetName(UnityResolve::UnityType::Array<Il2cppString*>* assetNames, std::string_view part,
+                            std::string* assetPath, std::string* failure) {
+        if (!ReadSingleAssetName(assetNames, assetPath, failure)) return false;
+
+        // Check the file name only: the path may include folders and an extension.
+        const auto fileName = assetPath->substr(assetPath->find_last_of('/') + 1);
+        auto own = GetChibiBundleName(fileName);
+        if (!own) own = GetChibiBundleName(std::string_view(fileName).substr(0, fileName.find_last_of('.')));
+        if (!own || !own->isCostume || own->part != part) {
+            *failure = "asset is not the same part of a costume chibi: " + *assetPath;
+            return false;
+        }
+        return true;
+    }
+
+    // Loads the replacement of one chibi bundle; on failure *bundle is null and *failure explains
+    // why. A costume chibi may be made for another outfit, so *assetPath returns the name of its
+    // asset. It stays empty for a chibi hair, whose asset names already match the requested ones.
+    void LoadChibiBundle(const std::string& chibi, std::string_view part, bool isCostume, void** bundle,
+                         size_t* fileSize, std::string* assetPath, std::string* failure) {
+        if (isCostume && (!GetAllAssetNamesIcall() || !UnloadBundleIcall())) {
+            *failure = "AssetBundle.GetAllAssetNames or Unload icall not found";
+            return;
+        }
+        // Read from models/ (not local-files/models) to avoid FilesChecker wiping.
+        LoadReplacementBundleFile(Local::GetBasePath() / "models" / (chibi + std::string(part) + ".unity3d"),
+                                  bundle, fileSize, failure);
+        if (!*bundle || !isCostume) return;
+        if (!ReadChibiAssetName(GetAllAssetNamesIcall()(*bundle), part, assetPath, failure)) {
+            UnloadBundleIcall()(*bundle, true);
+            *bundle = nullptr;
+        }
+    }
+
+    // Decides once per chibi whether all three bundles can be replaced together: only when all
+    // three files exist. The files of a costume chibi are also opened once, because its parts have
+    // other names than the official ones and cannot work together with them. The decision is kept
+    // for the rest of the process, so official and replaced parts are never mixed when files appear
+    // later. A disabled chibi never logs again.
+    namespace ChibiReplace {
+        enum class Decision { Checking, Off, On };
+        std::mutex mutex{};
+        std::unordered_map<std::string, Decision> decisions{};
+
+        bool CanOpenAll(const std::string& chibi) {
+            for (const auto part : chibiParts) {
+                void* bundle = nullptr;
+                size_t fileSize = 0;
+                std::string assetPath, failure;
+                LoadChibiBundle(chibi, part, true, &bundle, &fileSize, &assetPath, &failure);
+                if (!bundle) {
+                    Log::ErrorFmt("[ModelReplace] %s%s: %s, using original for all three chibi files",
+                                  chibi.c_str(), part.data(), failure.c_str());
+                    return false;
+                }
+                UnloadBundleIcall()(bundle, true);
+            }
+            return true;
+        }
+
+        bool IsEnabled(const ChibiBundleName& name) {
+            std::unique_lock lock(mutex);
+            const auto iter = decisions.find(name.chibi);
+            if (iter != decisions.end()) {
+                // Requested again while its files are being opened below: they cannot be used for
+                // this request, so the original is used for all three.
+                if (iter->second == Decision::Checking) iter->second = Decision::Off;
+                return iter->second == Decision::On;
+            }
+            const bool exist = std::all_of(std::begin(chibiParts), std::end(chibiParts),
+                    [&](std::string_view part) {
+                        std::error_code error;
+                        return std::filesystem::is_regular_file(Local::GetBasePath() / "models" /
+                                (name.chibi + std::string(part) + ".unity3d"), error);
+                    });
+            if (!exist || !name.isCostume) {
+                decisions.emplace(name.chibi, exist ? Decision::On : Decision::Off);
+                return exist;
+            }
+
+            // Unity may run callbacks that request another chibi, so open the files without the lock.
+            decisions.emplace(name.chibi, Decision::Checking);
+            lock.unlock();
+            const bool canOpenAll = CanOpenAll(name.chibi);
+            lock.lock();
+            // Keep a decision made in the meantime.
+            auto& decision = decisions.at(name.chibi);
+            if (decision == Decision::Checking) decision = canOpenAll ? Decision::On : Decision::Off;
+            return decision == Decision::On;
+        }
+
+        void SetDisabled(const ChibiBundleName& name) {
+            std::lock_guard lock(mutex);
+            decisions.insert_or_assign(name.chibi, Decision::Off);
+        }
+    }
+
+    DEFINE_HOOK(void, OctoAssetBundleLoader_LoadFromCacheOrDownload,
+                (void* self, Il2cppString* assetBundleName, void* onComplete, void* onProgress, void* method)) {
+
+        // Accept a name that already ends in .unity3d; reject path separators and "..".
+        std::string name = assetBundleName ? assetBundleName->ToString() : std::string();
+        if (name.empty()) {
+            return OctoAssetBundleLoader_LoadFromCacheOrDownload_Orig(self, assetBundleName, onComplete, onProgress, method);
+        }
+        if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos ||
+            name.find("..") != std::string::npos) {
+            return OctoAssetBundleLoader_LoadFromCacheOrDownload_Orig(self, assetBundleName, onComplete, onProgress, method);
+        }
+        if (Config::debugImageResourceLog &&
+            (name.find("spi_sd_chr_hair_") != std::string::npos || name.find("spi_sd_chr_cos_") != std::string::npos)) {
+            Log::DebugFmt("[ModelReplace] chibi bundle requested: %s", name.c_str());
+        }
+        if (name.size() >= 8 && name.compare(name.size() - 8, 8, ".unity3d") == 0) {
+            // keep as-is
+        } else {
+            name += ".unity3d";
+        }
+
+        // The game asks the bundle for an asset with the bundle's own name, without the extension.
+        const auto requestedAsset = name.substr(0, name.size() - 8);
+
+        // An official bundle must be asked for its own name, so forget any replacement name first.
+        const auto useOriginal = [&]() {
+            ModelReplaceNames::Remove(requestedAsset);
+            OctoAssetBundleLoader_LoadFromCacheOrDownload_Orig(self, assetBundleName, onComplete, onProgress, method);
+        };
+
+        // A 2D chibi hair or costume consists of three bundles that must be replaced together. The
+        // asset names of a chibi hair already match the requested name. A costume chibi may be made
+        // for another outfit, so its asset names are mapped like those of the models. The loaded
+        // assets are never renamed: Spine matches the texture's name to the page name in the atlas.
+        // The requested name is logged above, before every early return, so a phone log shows the
+        // exact requested name in every case.
+        // A request without the .unity3d ending is handled exactly like one with it; the ending is
+        // appended to `name` above, so `requestedAsset` is the same in both cases.
+        if (const auto chibiName = GetChibiBundleName(requestedAsset); chibiName) {
+            if (!ChibiReplace::IsEnabled(*chibiName)) return useOriginal();
+            if (!onComplete) {
+                Log::ErrorFmt("[ModelReplace] %s: onComplete is null, using original", name.c_str());
+                return useOriginal();
+            }
+            const auto onComplete_klass = Il2cppUtils::get_class_from_instance(onComplete);
+            if (!onComplete_klass) {
+                Log::ErrorFmt("[ModelReplace] %s: onComplete class not found, using original", name.c_str());
+                return useOriginal();
+            }
+            const auto onComplete_invoke_mtd = Il2cppUtils::il2cpp_class_get_method_from_name(
+                    onComplete_klass, "Invoke", 2);
+            if (!onComplete_invoke_mtd || !onComplete_invoke_mtd->methodPointer) {
+                Log::ErrorFmt("[ModelReplace] %s: onComplete.Invoke(2) not found or has no method pointer, using original", name.c_str());
+                return useOriginal();
+            }
+            size_t fileSize = 0;
+            std::string assetPath, failure;
+            void* bundle = nullptr;
+            LoadChibiBundle(chibiName->chibi, chibiName->part, chibiName->isCostume, &bundle, &fileSize, &assetPath, &failure);
+            if (!bundle) {
+                // One failure means the other two would mix with the official part, so stop replacing.
+                Log::ErrorFmt("[ModelReplace] %s: %s, using original", name.c_str(), failure.c_str());
+                ChibiReplace::SetDisabled(*chibiName);
+                return useOriginal();
+            }
+
+            // Set before onComplete: the game may ask for the asset from inside the callback.
+            if (chibiName->isCostume) ModelReplaceNames::Set(requestedAsset, assetPath);
+
+            // Invoke onComplete with the bundle, null (LoadError) and the trailing MethodInfo.
+            const auto onComplete_invoke = reinterpret_cast<void (*)(void*, void*, void*, void*)>(
+                    onComplete_invoke_mtd->methodPointer
+            );
+            onComplete_invoke(onComplete, bundle, nullptr, onComplete_invoke_mtd);
+            Log::InfoFmt("[ModelReplace] %s replaced (%zu bytes)", name.c_str(), fileSize);
+            return;
+        }
+
+        // Only hook mdl_chr_*_hair and mdl_chr_*_body models.
+        const auto modelPart = GetReplaceableModelPart(requestedAsset);
+        if (modelPart.empty()) {
+            return OctoAssetBundleLoader_LoadFromCacheOrDownload_Orig(self, assetBundleName, onComplete, onProgress, method);
+        }
+
+        // A body whose rename failed earlier in this process cannot use the replacement: load the
+        // original before any replacement file is read.
+        if (modelPart == "body" && ModelReplaceNames::IsRenameFailed(requestedAsset)) {
+            Log::InfoFmt("[ModelReplace] %s: rename failed before, loading the original", name.c_str());
+            ModelReplaceNames::Remove(requestedAsset);
+            return OctoAssetBundleLoader_LoadFromCacheOrDownload_Orig(self, assetBundleName, onComplete, onProgress, method);
+        }
+
+        // Read from models/ (not local-files/models) to avoid FilesChecker wiping.
+        const auto bundlePath = Local::GetBasePath() / "models" / name;
+        if (std::error_code error; !std::filesystem::is_regular_file(bundlePath, error)) {
+            if (Config::debugImageResourceLog) {
+                Log::DebugFmt("[ModelReplace] %s: no replacement at %s", name.c_str(), bundlePath.c_str());
+            }
+            return useOriginal();
+        }
+
+        // Resolve and validate everything needed before loading so a loaded bundle is never leaked.
+        if (!onComplete) {
+            Log::ErrorFmt("[ModelReplace] %s: onComplete is null, using original", name.c_str());
+            return useOriginal();
+        }
+        const auto onComplete_klass = Il2cppUtils::get_class_from_instance(onComplete);
+        if (!onComplete_klass) {
+            Log::ErrorFmt("[ModelReplace] %s: onComplete class not found, using original", name.c_str());
+            return useOriginal();
+        }
+        const auto onComplete_invoke_mtd = Il2cppUtils::il2cpp_class_get_method_from_name(
+                onComplete_klass, "Invoke", 2);
+        if (!onComplete_invoke_mtd || !onComplete_invoke_mtd->methodPointer) {
+            Log::ErrorFmt("[ModelReplace] %s: onComplete.Invoke(2) not found or has no method pointer, using original", name.c_str());
+            return useOriginal();
+        }
+
+        const auto GetAllAssetNames = GetAllAssetNamesIcall();
+        const auto Unload = UnloadBundleIcall();
+        if (!GetAllAssetNames || !Unload) {
+            Log::ErrorFmt("[ModelReplace] %s: AssetBundle.GetAllAssetNames or Unload icall not found, using original", name.c_str());
+            return useOriginal();
+        }
+
+        // Load the replacement bundle with the same shared function the chibi path uses.
+        void* bundle = nullptr;
+        size_t fileSize = 0;
+        std::string failure;
+        LoadReplacementBundleFile(bundlePath, &bundle, &fileSize, &failure);
+        if (!bundle) {
+            Log::ErrorFmt("[ModelReplace] %s: %s, using original", name.c_str(), failure.c_str());
+            return useOriginal();
+        }
+
+        // The file may be built for another hair or outfit, so its asset can have a different name.
+        std::string assetPath;
+        if (!ReadModelAssetName(GetAllAssetNames(bundle), modelPart, &assetPath, &failure)) {
+            Unload(bundle, true);
+            Log::ErrorFmt("[ModelReplace] %s: %s, using original", name.c_str(), failure.c_str());
+            return useOriginal();
+        }
+        // A body whose own name differs from the requested name is renamed once it is loaded
+        // (see AssetBundleRequest_GetResult); one that already matches needs neither rename nor
+        // the set_name method.
+        if (modelPart == "body" && GetAssetStem(assetPath) != requestedAsset && !GetObjectSetNameMethod()) {
+            Unload(bundle, true);
+            Log::ErrorFmt("[ModelReplace] %s: Object.set_name not found, using original", name.c_str());
+            return useOriginal();
+        }
+        // Set before onComplete: the game may ask for the asset from inside the callback.
+        ModelReplaceNames::Set(requestedAsset, assetPath);
+
+        // Invoke onComplete with the bundle, null (LoadError) and the trailing MethodInfo.
+        const auto onComplete_invoke = reinterpret_cast<void (*)(void*, void*, void*, void*)>(
+                onComplete_invoke_mtd->methodPointer
+        );
+        onComplete_invoke(onComplete, bundle, nullptr, onComplete_invoke_mtd);
+        Log::InfoFmt("[ModelReplace] %s replaced (%zu bytes)", name.c_str(), fileSize);
     }
 
     DEFINE_HOOK(void, OnDownloadProgress_Invoke, (void* self, Il2cppString* name, uint64_t receivedLength, uint64_t contentLength)) {
@@ -6329,6 +6973,20 @@ namespace HoshimiLocal::HookMain {
                  Il2cppUtils::GetMethodPointer("Octo.dll", "Octo.Loader",
                                                "OctoResourceLoader", "LoadFromCacheOrDownload",
                                                {"System.String", "System.Action<System.String,Octo.LoadError>", "Octo.OnDownloadProgress"}));
+
+        // Hair and outfit pack models.
+        {
+            void* assetBundleLoaderAddr = Il2cppUtils::GetMethodPointer(
+                    "Octo.dll", "Octo.Loader", "OctoAssetBundleLoader", "LoadFromCacheOrDownload",
+                    {"System.String", "System.Action<UnityEngine.AssetBundle,Octo.LoadError>", "Octo.OnDownloadProgress"});
+            if (assetBundleLoaderAddr) {
+                ADD_HOOK(OctoAssetBundleLoader_LoadFromCacheOrDownload, assetBundleLoaderAddr);
+                Log::InfoFmt("[ModelReplace] Hook installed: OctoAssetBundleLoader.LoadFromCacheOrDownload at %p", assetBundleLoaderAddr);
+            } else {
+                Log::ErrorFmt("[ModelReplace] Hook not installed: OctoAssetBundleLoader.LoadFromCacheOrDownload not found");
+                if (Config::lazyInit) UnityResolveProgress::classProgress.current++;
+            }
+        }
 
         ADD_HOOK(Image_set_sprite,
                  Il2cppUtils::GetMethodPointer("UnityEngine.UI.dll", "UnityEngine.UI",

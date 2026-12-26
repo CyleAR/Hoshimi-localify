@@ -33,4 +33,4 @@ Background-only starts can load the game's already-installed translation files w
 
 - [Chinosk6 / gakuen-imas-localify](https://github.com/chinosk6/gakuen-imas-localify) — original code.
 - Vilebbit: [HoshimiToolkit](https://github.com/Vilebbit/HoshimiToolkit), [SolisClient](https://github.com/Vilebbit/SolisClient).
-- [tokanada / HoshimiLocalify-en](https://github.com/Project-Hoshimi/HoshimiLocalify-en) — private server support (modified).
+- [tokanada / HoshimiLocalify-en](https://github.com/Project-Hoshimi/HoshimiLocalify-en) — private server support and custom hair/outfit packs (modified).

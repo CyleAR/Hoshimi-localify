@@ -35,6 +35,7 @@ import io.github.cylear.hoshimi.localify.ui.components.IPTabRow
 import io.github.cylear.hoshimi.localify.ui.pages.subPages.AboutPage
 import io.github.cylear.hoshimi.localify.ui.pages.subPages.AdvanceSettingsPage
 import io.github.cylear.hoshimi.localify.ui.pages.subPages.ExtraSettingsPage
+import io.github.cylear.hoshimi.localify.ui.pages.subPages.HairPacksPage
 import io.github.cylear.hoshimi.localify.ui.pages.subPages.HomePage
 import io.github.cylear.hoshimi.localify.ui.pages.subPages.PrivateServerPage
 
@@ -43,6 +44,7 @@ private enum class SettingsPage(@StringRes val title: Int) {
     Home(R.string.home),
     Advanced(R.string.advanced_settings),
     Extras(R.string.extra_settings),
+    HairPacks(R.string.hair_packs),
     PrivateServer(R.string.private_server)
 }
 
@@ -83,6 +85,7 @@ fun SettingsTabs(modifier: Modifier = Modifier,
                     SettingsPage.Home -> HomePage(modifier, context = context, previewData = previewData, screenH = screenH)
                     SettingsPage.Advanced -> AdvanceSettingsPage(modifier, context = context, previewData = previewData, screenH = screenH)
                     SettingsPage.Extras -> ExtraSettingsPage(modifier, context = context, previewData = previewData, screenH = screenH)
+                    SettingsPage.HairPacks -> HairPacksPage(modifier, context = context, screenH = screenH)
                     SettingsPage.PrivateServer -> PrivateServerPage(modifier, context = context)
                 }
             }

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.AndroidAppHelper
+import android.app.Instrumentation
 import android.content.Context
 import android.content.Intent
 import android.content.Intent.FLAG_ACTIVITY_NEW_TASK
@@ -24,6 +25,7 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import android.content.res.XModuleResources
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.cylear.hoshimi.localify.hairpacks.HairPackReceiver
 import io.github.cylear.hoshimi.localify.hookUtils.FilesChecker
 import io.github.cylear.hoshimi.localify.mainUtils.RemoteAPIFilesChecker
 import io.github.cylear.hoshimi.localify.models.IdolyprideConfig
@@ -79,7 +81,8 @@ class HoshimiHookMain : IXposedHookLoadPackage, IXposedHookZygoteInit {
         if (nativeLibLoadSuccess) {
             NotificationTranslationHook.install(lpparam.packageName)
         }
-        if (lpparam.processName == lpparam.packageName) {
+        mainProcess = lpparam.processName == lpparam.packageName
+        if (mainProcess) {
             XposedHelpers.findAndHookMethod(android.app.Application::class.java, "attach", Context::class.java,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
@@ -185,6 +188,8 @@ class HoshimiHookMain : IXposedHookLoadPackage, IXposedHookZygoteInit {
             }
         })
 
+        hookNewIntentForHairPacks()
+
         val cls = lpparam.classLoader.loadClass("com.unity3d.player.UnityPlayer")
         XposedHelpers.findAndHookMethod(
             cls,
@@ -277,6 +282,34 @@ class HoshimiHookMain : IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
     }
 
+    private var mainProcess = false
+
+    /** Set once [initIprConfig] has finished with the hoshimi-local folder; packs wait for it. */
+    @Volatile
+    private var iprConfigReady = false
+
+    /**
+     * A launcher start has no extras: the module app answers `requestConfig` by starting the running
+     * game activity again. The next onResume normally sees that intent; it is also picked up here in
+     * case the game does not call setIntent.
+     */
+    private fun hookNewIntentForHairPacks() {
+        try {
+            XposedBridge.hookAllMethods(Instrumentation::class.java, "callActivityOnNewIntent",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!mainProcess) return
+                        val activity = param.args.firstOrNull { it is Activity } as? Activity ?: return
+                        val intent = param.args.firstOrNull { it is Intent } as? Intent
+                        HairPackReceiver.onIntent(activity, intent, iprConfigReady)
+                    }
+                })
+        }
+        catch (t: Throwable) {
+            Log.w(TAG, "[HairPacks] Cannot hook Instrumentation.callActivityOnNewIntent", t)
+        }
+    }
+
     fun initIprConfig(activity: Activity) {
         if (ModuleServerSelection.restartIfChanged(activity)) return
         if (activity.intent.getBooleanExtra("openPrivateServers", false)) {
@@ -324,38 +357,45 @@ class HoshimiHookMain : IXposedHookLoadPackage, IXposedHookZygoteInit {
                 intent.getParcelableExtra<Uri>("resource_file")
             }
 
-            // Check files version and assets version and update. Downloaded API resources take
-            // precedence: checking both would treat the API version as outdated on the next resume.
-            if (programConfig?.useBuiltInAssets == true && dataUri == null) {
-                FilesChecker.initAndCheck(activity.filesDir, modulePath)
-            }
+            try {
+                // Check files version and assets version and update. Downloaded API resources take
+                // precedence: checking both would treat the API version as outdated on the next resume.
+                if (programConfig?.useBuiltInAssets == true && dataUri == null) {
+                    FilesChecker.initAndCheck(activity.filesDir, modulePath)
+                }
 
-            // Force export assets files
-            if (initConfig?.forceExportResource == true) {
-                FilesChecker.updateFiles()
-            }
+                // Force export assets files
+                if (initConfig?.forceExportResource == true) {
+                    FilesChecker.updateFiles()
+                }
 
-            // Use hot update file
-            if (programConfig?.useAPIAssets == true) {
-                if (dataUri != null) {
-                    if (!externalFilesChecked) {
-                        externalFilesChecked = true
-                        // Log.d(TAG, "dataUri: $dataUri")
-                        val updated = FileHotUpdater.updateFilesFromZip(activity, dataUri, activity.filesDir,
-                            false)
-                        if (!updated && programConfig.useBuiltInAssets) {
-                            // The zip may be partly extracted, so reinstall even if the version matches.
-                            FilesChecker.initAndCheck(activity.filesDir, modulePath, forceReinstall = true)
+                // Use hot update file
+                if (programConfig?.useAPIAssets == true) {
+                    if (dataUri != null) {
+                        if (!externalFilesChecked) {
+                            externalFilesChecked = true
+                            // Log.d(TAG, "dataUri: $dataUri")
+                            val updated = FileHotUpdater.updateFilesFromZip(activity, dataUri, activity.filesDir,
+                                false)
+                            if (!updated && programConfig.useBuiltInAssets) {
+                                // The zip may be partly extracted, so reinstall even if the version matches.
+                                FilesChecker.initAndCheck(activity.filesDir, modulePath, forceReinstall = true)
+                            }
+                        }
+                    }
+                    else if (programConfig.useAPIAssets) {
+                        if (!File(activity.filesDir, localizationFilesDir).exists() &&
+                            (initConfig?.forceExportResource == false)) {
+                            // Use API resources without checking built-in; if API resources are invalid and no plugin data in game, release built-in data
+                            FilesChecker.initAndCheck(activity.filesDir, modulePath)
                         }
                     }
                 }
-                else if (programConfig.useAPIAssets) {
-                    if (!File(activity.filesDir, localizationFilesDir).exists() &&
-                        (initConfig?.forceExportResource == false)) {
-                        // Use API resources without checking built-in; if API resources are invalid and no plugin data in game, release built-in data
-                        FilesChecker.initAndCheck(activity.filesDir, modulePath)
-                    }
-                }
+            }
+            finally {
+                // hoshimi-local is ready (or failed): the packs can be copied next to it now.
+                iprConfigReady = true
+                if (mainProcess) HairPackReceiver.onIntent(activity, activity.intent, true)
             }
 
             val effectiveConfig = initConfig ?: IdolyprideConfig()

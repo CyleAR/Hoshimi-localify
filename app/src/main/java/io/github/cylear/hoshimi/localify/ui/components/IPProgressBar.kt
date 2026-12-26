@@ -15,7 +15,8 @@ import androidx.compose.ui.unit.dp
 
 
 @Composable
-fun IPProgressBar(modifier: Modifier = Modifier, progress: Float, isError: Boolean = false) {
+fun IPProgressBar(modifier: Modifier = Modifier, progress: Float, isError: Boolean = false,
+                  pendingText: String = "Downloading") {
     val animatedProgress by animateFloatAsState(targetValue = progress, label = "progressAnime")
 
     Row(
@@ -44,7 +45,7 @@ fun IPProgressBar(modifier: Modifier = Modifier, progress: Float, isError: Boole
 
         Spacer(modifier = Modifier.width(8.dp))
 
-        Text(if (progress > 0f) "${(progress * 100).toInt()}%" else if (isError) "Failed" else "Downloading")
+        Text(if (progress > 0f) "${(progress * 100).toInt()}%" else if (isError) "Failed" else pendingText)
     }
 }
 

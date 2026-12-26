@@ -2,8 +2,12 @@ package io.github.cylear.hoshimi.localify
 
 import android.app.Activity
 import android.content.Intent
+import android.util.Log
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import io.github.cylear.hoshimi.localify.hairpacks.HairCatalog
+import io.github.cylear.hoshimi.localify.hairpacks.HairPackFileList
+import io.github.cylear.hoshimi.localify.hairpacks.HairPackStore
 import io.github.cylear.hoshimi.localify.hookUtils.FilesChecker
 import io.github.cylear.hoshimi.localify.mainUtils.json
 import io.github.cylear.hoshimi.localify.models.IdolyprideConfig
@@ -184,5 +188,40 @@ fun <T> T.onClickStartGame(requestedPackage: String? = null, openPrivateServers:
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
     }
 
+    putHairPacks(intent, gamePackageName)
     startActivity(intent)
+}
+
+/** Tells the game which pack files to use and lets it read exactly those files. */
+private fun Activity.putHairPacks(intent: Intent, gamePackageName: String) {
+    try {
+        val store = HairPackStore(File(filesDir, HairPackStore.FOLDER_NAME))
+        val list = if (store.packs().isEmpty()) {
+            HairPackFileList()
+        }
+        else {
+            val catalog = assets.open(HairCatalog.ASSET_FILE).use { HairCatalog.parse(it.reader().readText()) }
+            HairPackFileList.build(store.reconcileForLaunch(catalog), catalog) { pack, file ->
+                val uri = FileProvider.getUriForFile(
+                    this,
+                    "${BuildConfig.APPLICATION_ID}.fileprovider",
+                    store.file(pack, file)
+                )
+                grantUriPermission(gamePackageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                uri.toString()
+            }
+        }
+        if (list.files.size > HairPackFileList.MAX_FILES) {
+            Log.e(TAG, "[HairPacks] Too many pack files: ${list.files.size}")
+            Toast.makeText(this,
+                getString(R.string.hair_pack_too_many_files, list.files.size, HairPackFileList.MAX_FILES),
+                Toast.LENGTH_LONG).show()
+            return
+        }
+        intent.putExtra(HairPackFileList.EXTRA_NAME, list.toJson())
+    }
+    catch (e: Exception) {
+        // Without the extra the game keeps the files it has.
+        Log.e(TAG, "[HairPacks] Cannot send the packs to the game", e)
+    }
 }
