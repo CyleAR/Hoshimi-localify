@@ -859,19 +859,31 @@ namespace HoshimiLocal::HookMain {
         return fontAsset && materialField ? Il2cppUtils::ClassGetFieldValue<void*>(fontAsset, materialField) : nullptr;
     }
 
+    // Outlines and shadows are as wide as (padding + 1) / point size of the font. Solis-MK5, which draws the digits,
+    // Latin and punctuation next to the Korean text, has 8/34. Only valid while the atlas of the font is still empty.
+    bool SetFontAssetPadding(void* fontAsset, int padding) {
+        static auto fontKlass = Il2cppUtils::GetClass("Unity.TextMeshPro.dll", "TMPro", "TMP_FontAsset");
+        static auto paddingField = fontKlass ? fontKlass->Get<UnityResolve::Field>("m_AtlasPadding") : nullptr;
+        static auto SetFloat = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Material",
+                                                      "SetFloat", {"System.String", "System.Single"});
+        auto material = GetFontAssetMaterial(fontAsset);
+        if (!paddingField || !SetFloat || !material) return false;
+        Il2cppUtils::ClassSetFieldValue(fontAsset, paddingField, padding);
+        SetFloat->Invoke<void>(material, Il2cppString::New("_GradientScale"), static_cast<float>(padding + 1));
+        return true;
+    }
+
     // The bundle ships with an 8192 atlas at 80pt, which takes 64MB each in RAM and on the GPU. At 48pt all characters
-    // of the translation data fill about half of a 4096 atlas (16MB), still sharper than the built-in font (34pt).
-    // Outline and shadow sizes scale with padding / point size; the padding matches the built-in font (7/48 vs 5/34).
+    // of the translation data fill up to 70% of a 4096 atlas (16MB), still sharper than the built-in font (34pt).
     // Only valid while the atlas is still empty.
     void ConfigureRuntimeFontAtlas(void* fontAsset) {
         constexpr int atlasSize = 4096;
         constexpr int pointSize = 48;
-        constexpr int padding = 7;
+        constexpr int padding = 10;  // 11/48, the closest to Solis-MK5
         static auto fontKlass = Il2cppUtils::GetClass("Unity.TextMeshPro.dll", "TMPro", "TMP_FontAsset");
         static auto field = [](const char* name) {
             return fontKlass ? fontKlass->Get<UnityResolve::Field>(name) : nullptr;
         };
-        static auto paddingField = field("m_AtlasPadding");
         static auto widthField = field("m_AtlasWidth");
         static auto heightField = field("m_AtlasHeight");
         static auto faceInfoField = field("m_FaceInfo");
@@ -881,7 +893,7 @@ namespace HoshimiLocal::HookMain {
         static auto SetFloat = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Material",
                                                       "SetFloat", {"System.String", "System.Single"});
         auto material = GetFontAssetMaterial(fontAsset);
-        if (!paddingField || !widthField || !heightField || !faceInfoField || !glyphTableField ||
+        if (!widthField || !heightField || !faceInfoField || !glyphTableField ||
             !ClearFontAssetData || !SetFloat || !material) {
             Log::ErrorFmt("[Font] Could not configure the runtime Korean font atlas");
             return;
@@ -918,10 +930,9 @@ namespace HoshimiLocal::HookMain {
             *reinterpret_cast<float*>(faceInfo + offset) = value * static_cast<float>(pointSize);
         }
 
-        Il2cppUtils::ClassSetFieldValue(fontAsset, paddingField, padding);
+        if (!SetFontAssetPadding(fontAsset, padding)) Log::ErrorFmt("[Font] Could not set the padding of the runtime Korean font");
         Il2cppUtils::ClassSetFieldValue(fontAsset, widthField, atlasSize);
         Il2cppUtils::ClassSetFieldValue(fontAsset, heightField, atlasSize);
-        SetFloat->Invoke<void>(material, Il2cppString::New("_GradientScale"), static_cast<float>(padding + 1));
         SetFloat->Invoke<void>(material, Il2cppString::New("_TextureWidth"), static_cast<float>(atlasSize));
         SetFloat->Invoke<void>(material, Il2cppString::New("_TextureHeight"), static_cast<float>(atlasSize));
         // Resets the free area of the atlas, which the bundle stores for 8192.
@@ -962,6 +973,9 @@ namespace HoshimiLocal::HookMain {
             std::memcpy(dst, src, metricSize);
             Log::InfoFmt("[Font] Matched Korean font size to Solis via FaceInfo memcpy");
         }
+
+        // Same point size as Solis-MK5 now, so its padding gives the same outline width.
+        if (!SetFontAssetPadding(sourceSansProAsset, 7)) Log::ErrorFmt("[Font] Could not set the padding of the Korean font");
 
         if (set_isMultiAtlasTexturesEnabled)
             set_isMultiAtlasTexturesEnabled->Invoke<void>(sourceSansProAsset, reinterpret_cast<void*>(1));
@@ -1362,6 +1376,48 @@ namespace HoshimiLocal::HookMain {
         }
     }
 
+    // The outlines of the game are made for Japanese text and look heavy around Korean text.
+    constexpr float outlineScale = 0.85f;
+
+    // Makes the outline of a text material thinner. An outline of width w is centered on the glyph edge moved out by the
+    // face dilate d, so it covers d - w to d + w. The inner edge stays, which keeps the strokes as thick as before.
+    void ScaleOutline(void* material) {
+        if (!Config::replaceFont || !material || !IsNativeObjectAlive(material)) return;
+        static auto HasProperty = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Material",
+                                                         "HasProperty", {"System.Int32"});
+        static auto GetFloat = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Material",
+                                                      "GetFloat", {"System.Int32"});
+        static auto SetFloat = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Material",
+                                                      "SetFloat", {"System.Int32", "System.Single"});
+        static auto PropertyToID = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll", "UnityEngine", "Shader",
+                                                          "PropertyToID", {"System.String"});
+        if (!HasProperty || !GetFloat || !SetFloat || !PropertyToID) return;
+        static const int outlineId = PropertyToID->Invoke<int>(Il2cppString::New("_OutlineWidth"));
+        static const int dilateId = PropertyToID->Invoke<int>(Il2cppString::New("_FaceDilate"));
+        if (!HasProperty->Invoke<bool>(material, outlineId) || !HasProperty->Invoke<bool>(material, dilateId)) return;
+
+        const auto width = GetFloat->Invoke<float>(material, outlineId);
+        if (width <= 0.0f) return;
+        const auto dilate = GetFloat->Invoke<float>(material, dilateId);
+        // Copies of a scaled material carry its exact values, and must not be scaled again.
+        static std::set<std::pair<float, float>> scaledValues{};
+        if (scaledValues.contains({width, dilate})) return;
+
+        const auto newWidth = width * outlineScale;
+        const auto newDilate = dilate - (width - newWidth);
+        SetFloat->Invoke<void>(material, outlineId, newWidth);
+        SetFloat->Invoke<void>(material, dilateId, newDilate);
+        scaledValues.emplace(GetFloat->Invoke<float>(material, outlineId), GetFloat->Invoke<float>(material, dilateId));
+        Log::InfoFmt("[Font] Outline of %s: width %.3f -> %.3f, dilate %.3f -> %.3f",
+                     GetUnityObjectName(material).c_str(), width, newWidth, dilate, newDilate);
+    }
+
+    // The Korean characters of a text are drawn with a copy of its material that TMP makes once and keeps.
+    DEFINE_HOOK(void*, TMP_MaterialManager_GetFallbackMaterial, (void* sourceMaterial, void* targetMaterial, void* mtd)) {
+        ScaleOutline(sourceMaterial);
+        return TMP_MaterialManager_GetFallbackMaterial_Orig(sourceMaterial, targetMaterial, mtd);
+    }
+
     // Both font modes keep the font of the text and only add the Korean font as its first fallback, so characters that
     // the game's own font has (digits, Latin, Japanese) keep their original look.
     void UpdateFont(void* TMP_Textself) {
@@ -1372,6 +1428,10 @@ namespace HoshimiLocal::HookMain {
 
         static auto get_font = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
                                                       "TMPro", "TMP_Text", "get_font");
+        static auto get_fontSharedMaterial = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
+                                                                    "TMPro", "TMP_Text", "get_fontSharedMaterial");
+        if (get_fontSharedMaterial) ScaleOutline(get_fontSharedMaterial->Invoke<void*>(TMP_Textself));
+
         if (!get_font) return;
         auto fontAsset = get_font->Invoke<void*>(TMP_Textself);
         if (!fontAsset) return;
@@ -6913,6 +6973,10 @@ namespace HoshimiLocal::HookMain {
         // TMP_FontAsset.Awake 훅: SourceSansPro-Regular (UABEA 교체본) 로드 시점 캡처
         ADD_HOOK(TMP_FontAsset_Awake, Il2cppUtils::GetMethodPointer("Unity.TextMeshPro.dll", "TMPro",
                                                                     "TMP_FontAsset", "Awake"));
+
+        ADD_HOOK(TMP_MaterialManager_GetFallbackMaterial, Il2cppUtils::GetMethodPointer(
+                "Unity.TextMeshPro.dll", "TMPro", "TMP_MaterialManager", "GetFallbackMaterial",
+                {"UnityEngine.Material", "UnityEngine.Material"}));
 
         ADD_HOOK(TMP_Text_set_text, Il2cppUtils::GetMethodPointer("Unity.TextMeshPro.dll", "TMPro",
                                                                   "TMP_Text", "set_text"));

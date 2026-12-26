@@ -15,7 +15,7 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen
 
 NAME = "HoshimiDash"
 POINT_SIZE = 80
-PADDING = 12  # same padding / point size as the Korean font, so outlines match
+PADDING = 18  # (padding + 1) / point size is close to the 8/34 of Solis-MK5, so outlines match
 ATLAS_WIDTH, ATLAS_HEIGHT = 512, 128
 DASHES = {0x2E3A: ("twoemdash", 1500), 0x2E3B: ("threeemdash", 2200)}  # advance in SourceSansPro
 SCALE = 1.5
