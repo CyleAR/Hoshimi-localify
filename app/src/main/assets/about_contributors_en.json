@@ -12,6 +12,12 @@
             "links": [
                 {"name": "Github", "link": "https://github.com/chinosk6"}
             ]
+        },
+        {
+            "name": "tokanada (Private server)",
+            "links": [
+                {"name": "Github", "link": "https://github.com/tokanada"}
+            ]
         }
     ],
     "contrib_img": {
