@@ -781,6 +781,21 @@ namespace HoshimiLocal::HookMain {
         }
         facePointSize = pointSize;
 
+        // Line metrics of Solis-MK5 (per point size), so that Korean text sits on the same lines as in the built-in mode.
+        constexpr std::pair<int, float> solisMetrics[] = {
+                {0x24, 1.3118f},   // line height
+                {0x28, 0.88f},     // ascent
+                {0x2C, 0.7941f},   // cap
+                {0x30, 0.5588f},   // mean
+                {0x38, -0.12f},    // descent
+                {0x4C, -0.1f},     // underline offset
+                {0x50, 0.05f},     // underline thickness
+                {0x54, 0.2235f},   // strikethrough offset
+        };
+        for (const auto& [offset, value] : solisMetrics) {
+            *reinterpret_cast<float*>(faceInfo + offset) = value * static_cast<float>(pointSize);
+        }
+
         Il2cppUtils::ClassSetFieldValue(fontAsset, paddingField, padding);
         Il2cppUtils::ClassSetFieldValue(fontAsset, widthField, atlasSize);
         Il2cppUtils::ClassSetFieldValue(fontAsset, heightField, atlasSize);
@@ -790,35 +805,6 @@ namespace HoshimiLocal::HookMain {
         // Resets the free area of the atlas, which the bundle stores for 8192.
         ClearFontAssetData->Invoke<void>(fontAsset, false);
         Log::InfoFmt("[Font] Runtime Korean font atlas: %d at %dpt", atlasSize, pointSize);
-    }
-
-    // Gives a text that uses the runtime font the style of sourceMaterial. TMP clones the game's material (shader,
-    // keywords and all) and swaps in the atlas of the runtime font, exactly as it does for fallback fonts.
-    void ApplyRuntimeFontMaterial(void* textComponent, void* sourceMaterial) {
-        static auto GetFallbackMaterial = Il2cppUtils::GetMethod(
-                "Unity.TextMeshPro.dll", "TMPro", "TMP_MaterialManager", "GetFallbackMaterial",
-                {"UnityEngine.Material", "UnityEngine.Material"});
-        static auto AddFallbackMaterialReference = Il2cppUtils::GetMethod(
-                "Unity.TextMeshPro.dll", "TMPro", "TMP_MaterialManager", "AddFallbackMaterialReference");
-        static auto set_fontSharedMaterial = Il2cppUtils::GetMethod(
-                "Unity.TextMeshPro.dll", "TMPro", "TMP_Text", "set_fontSharedMaterial");
-        static auto get_mainTexture = Il2cppUtils::GetMethod(
-                "UnityEngine.CoreModule.dll", "UnityEngine", "Material", "get_mainTexture");
-        if (!GetFallbackMaterial || !AddFallbackMaterialReference || !set_fontSharedMaterial || !get_mainTexture) return;
-
-        auto fontMaterial = GetFontAssetMaterial(runtimeKoreanFontAsset);
-        if (!fontMaterial || !IsNativeObjectAlive(fontMaterial)) return;
-        if (!sourceMaterial || !IsNativeObjectAlive(sourceMaterial)) return;
-        if (get_mainTexture->Invoke<void*>(sourceMaterial) == get_mainTexture->Invoke<void*>(fontMaterial)) return;
-
-        auto material = GetFallbackMaterial->Invoke<void*>(sourceMaterial, fontMaterial);
-        if (!material || !IsNativeObjectAlive(material)) return;
-        // TMP destroys a fallback material once its sub text objects release it; keep our own reference.
-        static std::unordered_set<void*> referencedMaterials{};
-        if (referencedMaterials.emplace(material).second) AddFallbackMaterialReference->Invoke<void>(material);
-
-        // Also recalculates the mesh padding, without which the outline is cut off at the glyph bounds.
-        set_fontSharedMaterial->Invoke<void>(textComponent, material);
     }
 
     void ActivateKoreanFont() {
@@ -1228,8 +1214,6 @@ namespace HoshimiLocal::HookMain {
     }
 
     std::unordered_set<void*> updatedFontPtrs{};
-    std::unordered_set<void*> forcedTextPtrs{};
-    std::unordered_set<void*> runtimeFallbackOriginalFontPtrs{};
 
     void TrackObservedFontAsset(void* fontAsset) {
         if (!fontAsset) return;
@@ -1256,92 +1240,25 @@ namespace HoshimiLocal::HookMain {
         }
     }
 
-    void AddOriginalFontFallbackToRuntimeFont(void* originalFontAsset, const char* source) {
-        auto koFont = GetKoreanFontAsset();
-        if (!Config::replaceFont || !Config::useRuntimeKoreanFont ||
-            !koFont || !originalFontAsset || originalFontAsset == koFont) {
-            return;
-        }
-        if (runtimeFallbackOriginalFontPtrs.contains(originalFontAsset)) return;
-        if (runtimeFallbackOriginalFontPtrs.size() > 512) runtimeFallbackOriginalFontPtrs.clear();
-
-        auto fallbackTable = GetOrCreateFallbackTable(koFont);
-        if (InsertFontAssetFallback(fallbackTable, originalFontAsset, source, false)) {
-            runtimeFallbackOriginalFontPtrs.emplace(originalFontAsset);
-        }
-    }
-
+    // Both font modes keep the font of the text and only add the Korean font as its first fallback, so characters that
+    // the game's own font has (digits, Latin, Japanese) keep their original look.
     void UpdateFont(void* TMP_Textself) {
         if (!Config::replaceFont) return;
 
-        // 전역 폴백 등록 (koPatchedFontAsset 이 준비됐을 때만 실행)
+        // 전역 폴백 등록 (한글 폰트가 준비됐을 때만 실행)
         RegisterKoreanFontFallback();
 
         static auto get_font = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
                                                       "TMPro", "TMP_Text", "get_font");
-        static auto set_font = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
-                                                      "TMPro", "TMP_Text", "set_font");
-        static auto get_name = Il2cppUtils::GetMethod("UnityEngine.CoreModule.dll",
-                                                      "UnityEngine", "Object", "get_name");
-        static auto SetAllDirty = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
-                                                         "TMPro", "TMP_Text", "SetAllDirty");
-        static auto SetVerticesDirty = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
-                                                              "TMPro", "TMP_Text", "SetVerticesDirty");
-        static auto SetMaterialDirty = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
-                                                              "TMPro", "TMP_Text", "SetMaterialDirty");
-        static auto get_fontSharedMaterial = Il2cppUtils::GetMethod("Unity.TextMeshPro.dll",
-                                                                    "TMPro", "TMP_Text", "get_fontSharedMaterial");
-
+        if (!get_font) return;
         auto fontAsset = get_font->Invoke<void*>(TMP_Textself);
         if (!fontAsset) return;
         TrackObservedFontAsset(fontAsset);
         if (updatedFontPtrs.size() > 200) updatedFontPtrs.clear();
-        if (forcedTextPtrs.size() > 1000) forcedTextPtrs.clear();
-
-        auto koFont = GetKoreanFontAsset();
-        if (!koFont) return;
-
-        if (fontAsset != koFont && !updatedFontPtrs.contains(fontAsset)) {
+        if (!updatedFontPtrs.contains(fontAsset)) {
             InjectKoreanFallbackIntoFontAsset(fontAsset, "TMP_Text.font.fallbackFontAssetTable");
         }
-        if (fontAsset == koFont) {
-            if (Config::useRuntimeKoreanFont) {
-                // The game may have assigned a material of the original font again.
-                if (get_fontSharedMaterial) {
-                    ApplyRuntimeFontMaterial(TMP_Textself, get_fontSharedMaterial->Invoke<void*>(TMP_Textself));
-                }
-                if (SetAllDirty) {
-                    SetAllDirty->Invoke<void>(TMP_Textself);
-                } else {
-                    if (SetVerticesDirty) SetVerticesDirty->Invoke<void>(TMP_Textself);
-                    if (SetMaterialDirty) SetMaterialDirty->Invoke<void>(TMP_Textself);
-                }
-            }
-            return;
-        }
-
-        if (Config::useRuntimeKoreanFont && set_font) {
-            AddOriginalFontFallbackToRuntimeFont(fontAsset, "RuntimeKoreanFont.fallbackFontAssetTable");
-
-            auto originalMaterial = get_fontSharedMaterial
-                    ? get_fontSharedMaterial->Invoke<void*>(TMP_Textself)
-                    : nullptr;
-            set_font->Invoke<void>(TMP_Textself, koFont);
-            ApplyRuntimeFontMaterial(TMP_Textself, originalMaterial);
-
-            if (SetAllDirty) {
-                SetAllDirty->Invoke<void>(TMP_Textself);
-            } else {
-                if (SetVerticesDirty) SetVerticesDirty->Invoke<void>(TMP_Textself);
-                if (SetMaterialDirty) SetMaterialDirty->Invoke<void>(TMP_Textself);
-            }
-
-            if (!forcedTextPtrs.contains(TMP_Textself)) {
-                forcedTextPtrs.emplace(TMP_Textself);
-            }
-        }
     }
-
 
     std::string currentPhoneSubtitleText{};
     void* phoneSubtitleTimerOwner = nullptr;
