@@ -15,8 +15,9 @@ import java.util.zip.ZipInputStream
 
 object FileHotUpdater {
     private fun unzip(zipFile: InputStream, destDir: String, matchNamePrefix: String = "",
-                      replaceMatchNamePrefix: String? = null) {
+                      replaceMatchNamePrefix: String? = null): Boolean {
         val buffer = ByteArray(1024)
+        var extracted = false
         try {
             val folder = File(destDir)
             if (!folder.exists()) {
@@ -43,6 +44,7 @@ object FileHotUpdater {
                 val filePath = destDir + File.separator + writeEntryName
                 if (!entry.isDirectory) {
                     extractFile(zipIn, filePath, buffer)
+                    extracted = true
                 } else {
                     val dir = File(filePath)
                     dir.mkdirs()
@@ -51,12 +53,14 @@ object FileHotUpdater {
                 entry = zipIn.nextEntry
             }
             zipIn.close()
+            return extracted
         } catch (e: Exception) {
             Log.e(TAG, "unzip error: $e")
+            return false
         }
     }
 
-    private fun unzip(zipFile: String, destDir: String, matchNamePrefix: String = "") {
+    private fun unzip(zipFile: String, destDir: String, matchNamePrefix: String = ""): Boolean {
         return unzip(FileInputStream(zipFile), destDir, matchNamePrefix)
     }
 
@@ -136,7 +140,8 @@ object FileHotUpdater {
         }
     }
 
-    fun updateFilesFromZip(activity: Activity, zipFileUri: Uri, filesDir: File, deleteAfterUpdate: Boolean) {
+    /** Returns true if files were extracted without an error. */
+    fun updateFilesFromZip(activity: Activity, zipFileUri: Uri, filesDir: File, deleteAfterUpdate: Boolean): Boolean {
         try {
             HoshimiHookMain.showToast("Updating files from zip...")
 
@@ -145,7 +150,8 @@ object FileHotUpdater {
                 basePath = it?.let { getZipResourcePath(it) }
                 if (basePath == null) {
                     Log.e(TAG, "getZipResourcePath failed.")
-                    return@updateFilesFromZip
+                    HoshimiHookMain.showToast("Updating files failed.")
+                    return false
                 }
             }
 
@@ -157,16 +163,17 @@ object FileHotUpdater {
             }*/
 
             activity.contentResolver.openInputStream(zipFileUri).use {
-                it?.let {
-                    unzip(it, File(filesDir, FilesChecker.localizationFilesDir).absolutePath,
-                        basePath!!, "../hoshimi-local/")
-                    if (deleteAfterUpdate) {
-                        activity.contentResolver.delete(zipFileUri, null, null)
-                    }
-                    HoshimiHookMain.showToast("Update success.")
+                if (it == null || !unzip(it, File(filesDir, FilesChecker.localizationFilesDir).absolutePath,
+                        basePath!!, "../hoshimi-local/")) {
+                    HoshimiHookMain.showToast("Updating files failed.")
+                    return false
                 }
             }
-
+            if (deleteAfterUpdate) {
+                activity.contentResolver.delete(zipFileUri, null, null)
+            }
+            HoshimiHookMain.showToast("Update success.")
+            return true
         }
         catch (e: java.io.FileNotFoundException) {
             Log.i(TAG, "updateFilesFromZip - file not found: $e")
@@ -176,6 +183,7 @@ object FileHotUpdater {
             Log.e(TAG, "updateFilesFromZip failed: $e")
             HoshimiHookMain.showToast("Updating files failed: $e")
         }
+        return false
     }
 
 }

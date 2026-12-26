@@ -15,10 +15,10 @@ object FilesChecker {
     const val localizationFilesDir = "hoshimi-local"
     var filesUpdated = false
 
-    fun initAndCheck(fileDir: File, modulePath: String) {
+    fun initAndCheck(fileDir: File, modulePath: String, forceReinstall: Boolean = false) {
         initDir(fileDir, modulePath)
 
-        checkFiles()
+        checkFiles(forceReinstall)
     }
 
     fun initDir(fileDir: File, modulePath: String) {
@@ -26,13 +26,17 @@ object FilesChecker {
         this.modulePath = modulePath
     }
 
-    fun checkFiles() {
+    fun checkFiles(forceReinstall: Boolean = false) {
         val installedVersion = getInstalledVersion()
         val pluginVersion = getPluginVersion()
         Log.d("HoshimiLocal", "installedVer: $installedVersion, pluginVer: $pluginVersion")
         if (pluginVersion == "0.0") return
 
-        if (installedVersion != pluginVersion) {
+        // updateFiles() copies only once per process, so never delete files it would not copy back.
+        if (forceReinstall) filesUpdated = false
+        if (filesUpdated) return
+
+        if (forceReinstall || installedVersion != pluginVersion) {
             val pluginBasePath = File(filesDir, localizationFilesDir)
             val localFilesDir = File(pluginBasePath, "local-files")
             val versionFile = File(pluginBasePath, "version.txt")

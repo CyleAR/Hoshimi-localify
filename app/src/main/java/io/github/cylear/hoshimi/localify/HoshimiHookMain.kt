@@ -315,8 +315,18 @@ class HoshimiHookMain : IXposedHookLoadPackage, IXposedHookZygoteInit {
                 FilesChecker.cleanAssets()
             }
 
-            // Check files version and assets version and update
-            if (programConfig?.useBuiltInAssets == true) {
+            val dataUri = if (programConfig?.useAPIAssets != true) {
+                null
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra("resource_file", Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>("resource_file")
+            }
+
+            // Check files version and assets version and update. Downloaded API resources take
+            // precedence: checking both would treat the API version as outdated on the next resume.
+            if (programConfig?.useBuiltInAssets == true && dataUri == null) {
                 FilesChecker.initAndCheck(activity.filesDir, modulePath)
             }
 
@@ -327,21 +337,17 @@ class HoshimiHookMain : IXposedHookLoadPackage, IXposedHookZygoteInit {
 
             // Use hot update file
             if (programConfig?.useAPIAssets == true) {
-                // val dataUri = intent.data
-                val dataUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra("resource_file", Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra<Uri>("resource_file")
-                }
-
                 if (dataUri != null) {
                     if (!externalFilesChecked) {
                         externalFilesChecked = true
                         // Log.d(TAG, "dataUri: $dataUri")
-                        FileHotUpdater.updateFilesFromZip(activity, dataUri, activity.filesDir,
+                        val updated = FileHotUpdater.updateFilesFromZip(activity, dataUri, activity.filesDir,
                             false)
-        }
+                        if (!updated && programConfig.useBuiltInAssets) {
+                            // The zip may be partly extracted, so reinstall even if the version matches.
+                            FilesChecker.initAndCheck(activity.filesDir, modulePath, forceReinstall = true)
+                        }
+                    }
                 }
                 else if (programConfig.useAPIAssets) {
                     if (!File(activity.filesDir, localizationFilesDir).exists() &&
